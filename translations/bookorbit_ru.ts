@@ -3,6 +3,18 @@
   <context>
     <name>BookOrbit</name>
     <message>
+      <source>This book has no content file available for download.</source>
+      <translation>У этой книги нет файла для скачивания.</translation>
+    </message>
+    <message>
+      <source>This file format is not supported for download.</source>
+      <translation>Скачивание файлов этого формата не поддерживается.</translation>
+    </message>
+    <message>
+      <source>BookOrbit returned invalid file details.</source>
+      <translation>BookOrbit вернул некорректные сведения о файле.</translation>
+    </message>
+    <message>
         <source>Book downloaded. %1</source>
         <translation>Книга скачана. %1</translation>
     </message>
@@ -1722,5 +1734,81 @@ Download an EPUB or FB2 from the catalog.</source><translation>Пока нече
         <translation>Файлы восстановления обновления требуют проверки. Новые загрузки заблокированы для их сохранности.</translation>
     </message>
 <message><source>Loading downloaded books…</source><translation>Загрузка скачанных книг…</translation></message>
+    <message>
+      <source>Synced: %1 of %2</source>
+      <translation>Синхронизировано %1 из %2</translation>
+    </message>
+    <message>
+      <source>Waiting: %1 · needs attention: %2</source>
+      <translation>Ожидают сверки: %1 · нужно действие: %2</translation>
+    </message>
+    <message>
+      <source>All (%1)</source>
+      <translation>Все (%1)</translation>
+    </message>
+    <message>
+      <source>Waiting (%1)</source>
+      <translation>Ожидают сверки (%1)</translation>
+    </message>
+    <message>
+      <source>Needs attention (%1)</source>
+      <translation>Нужно действие (%1)</translation>
+    </message>
+    <message>
+      <source>Synced (%1)</source>
+      <translation>Синхронизированы (%1)</translation>
+    </message>
+    <message>
+      <source>Files completed: %1 of %2</source>
+      <translation>Завершено файлов: %1 из %2</translation>
+    </message>
+    <message>
+      <source>Found: %1</source>
+      <translation>Найдено: %1</translation>
+    </message>
+    <message>
+      <source>Other books without position sync support: %1</source>
+      <translation>Ещё книг без поддержки синхронизации позиции: %1</translation>
+    </message>
+    <message>
+      <source>Found: %1 · showing %2–%3</source>
+      <translation>Найдено: %1 · показаны %2–%3</translation>
+    </message>
+    <message>
+      <source>Books %1–%2 of %3</source>
+      <translation>Книги %1–%2 из %3</translation>
+    </message>
+    <message>
+      <source>BookOrbit %1 is installed. Update the server to version 3.13.0 or later to sync reading positions.</source>
+      <translation>Установлен BookOrbit %1. Для синхронизации позиций обновите сервер до версии 3.13.0 или новее.</translation>
+    </message>
+    <message>
+      <source>Reading position sync is unavailable on this server.</source>
+      <translation>На этом сервере недоступна синхронизация позиций чтения.</translation>
+    </message>
+    <message>
+      <source>Could not verify the BookOrbit version. Check your connection and retry sync.</source>
+      <translation>Не удалось проверить версию BookOrbit. Проверьте подключение и повторите синхронизацию.</translation>
+    </message>
+    <message>
+      <source>BookOrbit accepts reading positions up to 2000 characters. Your complete position is still on the reader.</source>
+      <translation>BookOrbit принимает позиции длиной до 2000 символов. Полная позиция сохранена на ридере.</translation>
+    </message>
+    <message>
+      <source>BookOrbit did not return the time of the last change. Your position was not sent.</source>
+      <translation>BookOrbit не вернул время последнего изменения. Позиция не отправлена.</translation>
+    </message>
+    <message>
+      <source>Enter up to 200 characters to search the catalog.</source>
+      <translation>Для поиска в каталоге введите не более 200 символов.</translation>
+    </message>
+    <message>
+      <source>The book was merged. Sync its position again.</source>
+      <translation>Книги объединены. Синхронизируйте позицию ещё раз.</translation>
+    </message>
+    <message>
+      <source>The merged book has a different file. Your copy was kept. Position sync is paused.</source>
+      <translation>В объединённой книге другой файл. Ваша копия сохранена. Синхронизация позиции приостановлена.</translation>
+    </message>
 </context>
 </TS>

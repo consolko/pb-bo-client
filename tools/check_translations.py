@@ -19,19 +19,35 @@ for (source, _), translation in messages.items():
 literal = r'("(?:[^"\\]|\\.)*")'
 translated_source = re.compile(r'(?:qsTranslate|QCoreApplication::translate|QT_TRANSLATE_NOOP)\("BookOrbit",\s*'
                                + literal + r'(?:,\s*' + literal + r')?')
-for path in [root / 'qml/Main.qml', *root.glob('src/*.cpp'), *root.glob('src/*.h')]:
+qml_dir = root / 'qml'
+qml_files = sorted(qml_dir.rglob('*.qml'))
+resources = ET.parse(qml_dir / 'app.qrc')
+resource_files = {}
+for group in resources.findall('qresource'):
+    for entry in group.findall('file'):
+        path = (qml_dir / entry.text).resolve()
+        name = group.get('prefix', '').strip('/') + '/' + entry.get('alias', entry.text)
+        assert path.is_file(), f'Missing resource file: {path}'
+        assert name not in resource_files, f'Duplicate resource: {name}'
+        resource_files[name] = path
+assert resource_files.get('/Main.qml') == qml_dir / 'Main.qml', 'Missing qrc:/Main.qml'
+for path in qml_files:
+    assert path in resource_files.values(), f'QML file missing from app.qrc: {path}'
+
+cpp_files = sorted((root / 'src').rglob('*.cpp'))
+for path in [*qml_files, *cpp_files, *(root / 'src').rglob('*.h')]:
     for match in translated_source.finditer(path.read_text()):
         source = json.loads(match[1])
         comment = json.loads(match[2]) if match[2] else ''
         assert (source, comment) in messages, f'Missing Russian translation in {path.name}: {source} ({comment})'
-for path in root.glob('src/*.cpp'):
+for path in cpp_files:
     for match in re.finditer(r'trUpdate\(("(?:[^"\\]|\\.)*")', path.read_text()):
         assert (json.loads(match[1]), '') in messages, f'Missing update translation: {match[1]}'
 sources=(root / 'src/i18n.h').read_text()
 codes=re.findall(r'\{"([^"\n]+)", QT_TRANSLATE_NOOP\("BookOrbit",\s*("(?:[^"\\]|\\.)*")\)\}', sources)
 assert len(codes)==len({code for code, _ in codes}), 'Duplicate message codes'
 assert codes, 'No coded message templates'
-for path in [*root.glob('src/*.cpp'), *root.glob('tools/*.cpp')]:
+for path in [*cpp_files, *(root / 'tools').rglob('*.cpp')]:
     for code in re.findall(r'uiMessage\("([^"\n]+)"\)', path.read_text()):
         assert code in {key for key, _ in codes}, f'Unknown message code in {path.name}: {code}'
     for match in re.finditer(r'(?:trUpdate|messageForSource)\(("(?:[^"\\]|\\.)*")', path.read_text()):

@@ -7,6 +7,7 @@
 int main(int argc, char **argv) {
     qputenv("QT_PLUGIN_PATH", "/ebrmain/plugins");
     QCoreApplication app(argc,argv);
+    ProgressCacheScope progressCaches;
     if (argc != 2 && argc != 3 && argc != 4) return 3;
     setupDevice();
     if (argc==3 && QString::fromLocal8Bit(argv[2])=="--scan") {
@@ -24,12 +25,12 @@ int main(int argc, char **argv) {
         std::puts(qPrintable(cfi)); return cfi.isEmpty() ? 5 : 0;
     }
     if (argc==4 && QString::fromLocal8Bit(argv[2])=="--save-cfi") {
-        QString previous; UiMessage error;
+        QString previous;
         const QString path=QString::fromLocal8Bit(argv[1]);
         if (!readerPosition(path,&previous)) return 4;
-        const bool ok=saveReaderPosition(path,previous,prepareReaderPosition(path,QString::fromLocal8Bit(argv[3])),readerProfile(),&error);
-        std::puts(ok ? "saved" : qPrintable(error.text()));
-        return ok ? 0 : 5;
+        const auto error=saveReaderPosition(path,previous,prepareReaderPosition(path,QString::fromLocal8Bit(argv[3])),readerProfile());
+        std::puts(error.isEmpty() ? "saved" : qPrintable(error.text()));
+        return error.isEmpty() ? 0 : 5;
     }
     const auto state = readerFileState(QString::fromLocal8Bit(argv[1]));
     const char *name = state == ReaderFileState::Open ? "open" :

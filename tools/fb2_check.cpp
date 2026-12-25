@@ -11,6 +11,7 @@ static void require(bool ok,const char *what) { if (!ok) { std::fprintf(stderr,"
 static void write(const QString &path,const QByteArray &data) { QFile f(path); require(f.open(QIODevice::WriteOnly) && f.write(data)==data.size(),"write fixture"); }
 int main(int argc,char **argv) {
     QCoreApplication app(argc,argv);
+    ProgressCacheScope progressCaches;
     // Optional export compares this implementation with the real native model / Foliate in research.
     if (argc==2) {
         QString path=QString::fromLocal8Bit(argv[1]); QJsonArray points;
@@ -58,7 +59,7 @@ int main(int argc,char **argv) {
         require(bookPosition(path,"epubcfi(/6/8!/4/2/4/2/1:3)",&percent) && percent==100.0*double(64+3)/double(73),
             "last paragraph percentage matches the per-paragraph sum");
     }
-    clearEpubCache();
+    clearProgressCaches();
     require(bookCfi(path,cases[0].first,snapshot)==cases[0].second &&
         bookPosition(path,cases[4].second,nullptr,nullptr,nullptr,nullptr,nullptr,snapshot) &&
         sameBookPosition(path,cases[4].second,cases[4].second,true,snapshot) && progressWork().fb2Parses==1,

@@ -117,6 +117,53 @@ COLLECTIONS = [{"id": 11, "name": "К прочтению", "mediaType": "books",
                {"id": 14, "name": "Подкасты", "mediaType": "podcasts", "bookCount": 0, "isOwner": True}]
 
 
+RATINGS = {"rating_half": {"rating": 5, "ratingExact": 4.5},
+           "rating_whole": {"rating": 3},
+           "rating_clear": {"rating": None, "ratingExact": None},
+           "rating_fallback": {"rating": 2, "ratingExact": None}}
+MERGES = {"book_merged", "book_merged_missing", "book_merged_changed"}
+PROGRESS = "/api/v1/reading-progress"
+FIXED_TIME = "2026-01-01T00:00:00.001Z"
+
+
+def progress_entry(file_id, cfi=None, percentage=0, *, page=None, seconds=None, stamp=None):
+    if stamp is None and (cfi or percentage or page or seconds is not None):
+        stamp = FIXED_TIME
+    return {"fileId": file_id, "percentage": percentage, "updatedAt": stamp,
+            "text": {"cfi": cfi, "page": page, "updatedAt": stamp},
+            "narration": {"seconds": seconds, "fragment": None, "sectionIndex": None, "percentage": None,
+                          "updatedAt": stamp if seconds is not None else None},
+            "kobo": {"source": None, "type": None, "value": None, "contentPercent": None},
+            "koreader": None}
+
+
+def server_time(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def next_time(entry):
+    # A deterministic server clock also makes writes in the same millisecond reproducible.
+    stamp = server_time(entry["updatedAt"] or FIXED_TIME) + timedelta(milliseconds=1)
+    return stamp.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def valid_text_write(write):
+    # The client may send only its exact text coordinate, never another reader's fields.
+    if not isinstance(write, dict) or set(write) != {"fileId", "kind", "percentage", "editedAt", "text"}:
+        return False
+    text = write["text"]
+    if (type(write["fileId"]) is not int or write["fileId"] <= 0 or write["kind"] != "text"
+            or type(write["percentage"]) not in (int, float) or not 0 <= write["percentage"] <= 100
+            or not isinstance(text, dict) or set(text) != {"cfi", "page"} or text["page"] is not None
+            or not isinstance(text["cfi"], str) or not 1 <= len(text["cfi"]) <= 2000
+            or not isinstance(write["editedAt"], str)):
+        return False
+    try:
+        return server_time(write["editedAt"]).tzinfo is not None
+    except ValueError:
+        return False
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         # Never log bodies, passwords or Authorization headers.
@@ -136,21 +183,56 @@ class Handler(BaseHTTPRequestHandler):
     def route(self, body):
         path = self.path.split("?", 1)[0]
         with self.server.count_lock:
-            key = self.command + " " + path
+            key = self.command + " " + (self.path if path == PROGRESS else path)
+            if path == PROGRESS and self.command == "PUT":
+                self.server.progress_writes.append(body)
+                if self.server.count_file:
+                    writes_file = self.server.count_file.with_name("progress-writes.json")
+                    temporary = writes_file.with_suffix(".tmp")
+                    temporary.write_text(json.dumps(self.server.progress_writes))
+                    temporary.replace(writes_file)
             self.server.counts[key] = self.server.counts.get(key, 0) + 1
+            self.server.request_order.append(key)
             if self.server.count_file:
                 temporary = self.server.count_file.with_suffix(".tmp")
                 temporary.write_text(json.dumps(self.server.counts))
                 temporary.replace(self.server.count_file)
+                order_file = self.server.count_file.with_name("request-order.json")
+                temporary = order_file.with_suffix(".tmp")
+                temporary.write_text(json.dumps(self.server.request_order))
+                temporary.replace(order_file)
         fault = self.server.fault_file
         mode = fault.read_text().strip() if fault and fault.exists() else ""
         if mode == "audit_catalog_error" and path == "/api/v1/books/query":
             return self.send(503, {})
         if mode == "bad_catalog_json" and path == "/api/v1/books/query":
             return self.send(200, b"not JSON", "text/plain")
-        if mode == "audit_post401" and path == "/api/v1/books/files/101/progress" and self.command == "POST":
+        if mode == "audit_put401" and key == "PUT " + PROGRESS:
             fault.write_text("audit_refresh_race")
             return self.send(401, {})
+        if ((mode == "job_download401" and path == "/api/v1/books/files/101/download") or
+                (mode == "job_progress401" and key == "GET " + PROGRESS + "?fileId=101") or
+                (mode == "job_metadata401" and path == "/api/v1/books/1")):
+            fault.write_text("hold_refresh")
+            return self.send(401, {})
+        if ((mode == "hold_refresh" and path == "/api/v1/auth/refresh") or
+                (mode == "hold_app_info" and path == "/api/v1/app-info") or
+                (mode == "hold_metadata" and path == "/api/v1/books/1") or
+                (mode == "hold_progress" and key == "GET " + PROGRESS + "?fileId=101")):
+            marker = mode.removeprefix("hold_") + "_waiting"
+            fault.write_text(marker)
+            deadline = time.monotonic() + 10
+            while fault.read_text().strip() == marker:
+                if time.monotonic() >= deadline:
+                    return self.send(503, {})
+                time.sleep(0.01)
+            release = fault.read_text().strip()
+            if release == "release_with_error":
+                return self.send(503, {})
+            if mode in ("hold_refresh", "hold_progress") and release == "expired":
+                return self.send(401, {})
+            if mode == "hold_app_info":
+                mode = release
         if path == "/api/v1/auth/login" and self.command == "POST":
             if (body.get("username"), body.get("password"), body.get("clientKind")) != ("demo", "demo", "native"):
                 return self.send(401, {"message": "Use demo / demo on this local fixture"})
@@ -159,15 +241,8 @@ class Handler(BaseHTTPRequestHandler):
             expiry = (datetime.now(timezone.utc)+timedelta(hours=1)).isoformat()
             return self.send(200, {"accessToken": TOKEN, "refreshToken": "0"*64, "accessTokenExpiresAt": expiry, "refreshTokenExpiresAt": expiry, "user": {"id": 1, "username": "demo"}})
         if path in ("/api/v1/auth/refresh", "/api/v1/auth/logout") and self.command == "POST":
-            if mode == "hold_refresh" and path.endswith("/refresh"):
-                fault.write_text("refresh_waiting")
-                deadline = time.monotonic() + 10
-                while fault.read_text().strip() == "refresh_waiting":
-                    if time.monotonic() >= deadline:
-                        return self.send(503, {})
-                    time.sleep(0.01)
             if mode == "audit_refresh_race":
-                self.server.progress["101"] = {"cfi": "epubcfi(/6/2!/4/82/1)", "pageNumber": None, "percentage": 40}
+                self.server.progress[101] = progress_entry(101, "epubcfi(/6/2!/4/82/1)", 40)
                 fault.write_text("")
             if mode == "slow_refresh":
                 time.sleep(0.5)
@@ -182,14 +257,63 @@ class Handler(BaseHTTPRequestHandler):
                 fault.write_text("")
             self.server.refresh_count += 1
             return self.send(200, {"accessToken": TOKEN, "refreshToken": f"{self.server.refresh_count:064x}"})
+        if path == "/api/v1/app-info" and self.command == "GET":
+            if mode == "app_info_error":
+                return self.send(503, {})
+            if mode == "app_info_bad_json":
+                return self.send(200, b'{"version":', "text/plain")
+            versions = {"app_info_old": "3.12.0", "app_info_new": "3.14.0", "app_info_invalid": "unknown"}
+            features = ["half-star-ratings", "book-merge"]
+            if mode != "app_info_missing":
+                features.append("reading-progress")
+            return self.send(200, {"version": versions.get(mode, "3.13.0"), "features": features,
+                                   "updateAvailable": None, "latestVersion": None, "maxUploadSizeMb": 100})
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             return self.send(401, {"message": "Unauthorized"})
         if mode in ("expired", "renew", "always401", "relogin"):
             return self.send(401, {"message": "Expired session"})
         if mode == "slow_refresh" and path.endswith("/download"):
             return self.send(401, {"message": "Expired session"})
+        if mode.startswith("book_file_policy_") and path in ("/api/v1/books/query", "/api/v1/books/1"):
+            case = mode.removeprefix("book_file_policy_")
+            file = {"id": 101, "format": "EPUB", "role": "primary"}
+            sizes = {"null": None, "negative": -1, "fraction": 1.5, "string": "42", "zero": 0,
+                     "limit": 100 * 1024 * 1024, "over": 100 * 1024 * 1024 + 1}
+            if case in sizes:
+                file["sizeBytes"] = sizes[case]
+            if case == "unknown":
+                file["format"] = "unknown"
+            if case == "second":
+                file["id"] = 102
+            if case in ("stream_limit", "stream_over"):
+                file.update(id=205, format="m4b")
+            book = {"id": 1, "title": "File policy", "authors": [], "hasCover": False,
+                    "files": [] if case == "empty" else [file]}
+            if path.endswith("/query"):
+                return self.send(200, {"items": [book], "total": 1, "page": 0, "size": 10})
+            return self.send(200, book)
+        if mode in ("book_file_policy_stream_limit", "book_file_policy_stream_over") and path == "/api/v1/books/files/205/download" and self.command == "GET":
+            over = mode.endswith("_over")
+            chunk = (b"B" if over else b"A") * (1024 * 1024)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(100 * len(chunk) + int(over)))
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(chunk)
+                if over:
+                    self.wfile.write(b"B")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         thumbnail = re.fullmatch(r"/api/v1/books/([1-3])/thumbnail", path)
         if thumbnail and self.command == "GET":
+            if mode == "hold_cover" and thumbnail[1] == "1":
+                fault.write_text("cover_waiting")
+                deadline = time.monotonic() + 10
+                while fault.read_text().strip() == "cover_waiting" and time.monotonic() < deadline:
+                    time.sleep(0.01)
             if thumbnail[1] == "3" or (mode in ("cover_removed", "cover_404") and thumbnail[1] == "1"):
                 return self.send(404, {"message": "No cover"})
             return self.send(200, cover(4 if mode == "cover_changed" and thumbnail[1] == "1" else int(thumbnail[1])), "image/png")
@@ -220,7 +344,13 @@ class Handler(BaseHTTPRequestHandler):
         if detail and self.command == "GET":
             if mode == "detail_error":
                 return self.send(503, {})
-            books = [book for book in library_books() if book["id"] == int(detail[1])]
+            book_id = int(detail[1])
+            if book_id == 1 and mode == "book_missing":
+                return self.send(404, {})
+            if book_id == 1 and mode in MERGES:
+                return self.send(404, {"errorCode": "BOOK_MERGED", "errorMeta": {"targetBookId": 77}})
+            merged = book_id == 77 and mode in MERGES
+            books = [book for book in library_books() if book["id"] == (1 if merged else book_id)]
             if not books:
                 return self.send(404, {})
             book = dict(books[0], authors=[{"id": 1, "name": "Локальный стенд", "sortName": None}],
@@ -230,6 +360,13 @@ class Handler(BaseHTTPRequestHandler):
                         genres=["Научная фантастика"], tags=["Тест"], rating=4, personalNote="Личная заметка из BookOrbit",
                         collections=[{"id": 11, "name": "К прочтению"}],
                         seriesName="Проверка серии", seriesIndex="2.5")
+            if book_id == 1 and mode in RATINGS:
+                book.update(RATINGS[mode])
+            if merged:
+                files = book["files"][1:]
+                if mode != "book_merged_missing":
+                    files.append(book["files"][0])
+                book.update(id=77, title="Merged book", files=files)
             # The basic catalog exposes EPUB 102, whereas the richer fixture
             # has PDF 204. Keep detail metadata consistent for basic repair tests.
             if book["id"] == 2 and mode != "features":
@@ -241,8 +378,11 @@ class Handler(BaseHTTPRequestHandler):
                 from audit_fixtures import ordinary_zip
                 raw = changed_epub() if mode == "audit_new_file" else ordinary_zip()
                 book["files"] = [dict(entry, sizeBytes=len(raw)) if entry["id"] == 101 else entry for entry in book["files"]]
+            if mode == "record_patch":
+                book["serverOnly"] = "outside offline schema"
+                book["files"] = [dict(entry, serverOnly=True) for entry in book["files"]]
             book.pop("readingProgress", None)  # Real detail API has no book-level percentage.
-            if any(str(entry["id"]) in self.server.progress for entry in book["files"]):
+            if any(entry["id"] in self.server.progress for entry in book["files"]):
                 book["readStatus"] = {"status": "reading"}
             if mode in ("completed_without_cfi", "completed_without_progress") and book["id"] == 1:
                 book["readStatus"] = {"status": "read"}
@@ -260,9 +400,18 @@ class Handler(BaseHTTPRequestHandler):
             page, size = body.get("pagination", {}).get("page"), body.get("pagination", {}).get("size")
             if type(page) is not int or page < 0 or type(size) is not int or not 1 <= size <= 100:
                 return self.send(400, {"message": "Invalid pagination"})
-            query = str(body.get("q", "")).casefold()
+            query = body.get("q", "")
+            if not isinstance(query, str) or len(query) > 200:
+                return self.send(400, {"message": "Invalid query"})
+            query = query.casefold()
             catalog = library_books() if mode in ("features", "tabs_remove_anchor") else BOOKS
             items = [dict(book) for book in catalog if query in book["title"].casefold()]
+            if mode in RATINGS:
+                for book in items:
+                    if book["id"] == 1:
+                        book.update(RATINGS[mode])
+            if mode == "record_patch":
+                items = [{"id": 1, "files": BOOKS[0]["files"], "readingProgress": None, "serverOnly": True}]
             if mode == "tabs_remove_anchor":
                 items = [book for book in items if book["id"] != 17]
             if mode == "cover_removed":
@@ -278,69 +427,18 @@ class Handler(BaseHTTPRequestHandler):
                     if book["id"] == 1:
                         book.pop("coverVersion", None)
             return self.send(200, {"items": items[page*size:(page+1)*size], "total": len(items), "page": page, "size": size})
-        match = re.fullmatch(r"/api/v1/books/files/(10[1-3]|202|203)/(download|progress)", path)
-        if match and match[2] == "progress":
-            file_id = match[1]
-            if mode == "slow_progress" and self.command == "GET": time.sleep(0.4)
-            if mode == "slow_confirm" and self.command == "POST":
-                fault.write_text("confirm_wait")
-            if mode == "confirm_wait" and self.command == "GET": time.sleep(0.4)
-            if mode == "uncertain_post" and self.command == "POST":
-                self.server.progress[file_id] = dict(body)
-                fault.write_text("confirm_error")
-                return self.send(503, {})
-            if mode == "confirm_error" and self.command == "GET": return self.send(503, {})
-            if mode in ("progress_remote", "progress_other"):
-                self.server.progress[file_id] = {"cfi": "epubcfi(/6/2!/4/" + ("62" if mode == "progress_remote" else "82") + "/1)", "pageNumber": None, "percentage": 40}
-                fault.write_text("")
-            if mode == "progress_metadata":
-                self.server.progress[file_id]["updatedAt"] = "2030-01-01T00:00:00Z"
-                fault.write_text("")
-            if mode == "progress_percentage_zero":
-                self.server.progress[file_id]["percentage"] = 0
-                fault.write_text("")
-            if mode == "fb2_remote" and file_id == "202":
-                self.server.progress[file_id] = {"cfi": "epubcfi(/6/2!/4/2/2/2/1:0)", "pageNumber": None, "percentage": 0}
-                self.server.progress["101"] = {"cfi": "epubcfi(/6/2!/4/62/1)", "pageNumber": None, "percentage": 63}
-            if mode == "fb2_restore" and file_id == "202":
-                self.server.progress[file_id] = {"cfi": "epubcfi(/6/2!/4/2/4/1:4)", "pageNumber": None, "percentage": 45}
-            if mode == "progress_range":
-                self.server.progress[file_id] = {"cfi": "epubcfi(/6/2!/4,/42/1:0,/48/1:20)", "pageNumber": None, "percentage": 25}
-                fault.write_text("")
-            if mode == "progress_page":
-                current = self.server.progress.setdefault(file_id, {"cfi": None, "percentage": 0})
-                current["pageNumber"] = 37
-                fault.write_text("")
-            at = re.fullmatch(r"progress_at_(\d+)(_seconds)?", mode)
-            if at:  # persistent: every request sees a fixed server record, optionally with another coordinate
-                self.server.progress[file_id] = {"cfi": f"epubcfi(/6/2!/4/{at[1]}/1)", "pageNumber": None, "percentage": 40,
-                                                 **({"positionSeconds": 12.5} if at[2] else {})}
-            if mode == "progress_without_cfi" or (mode == "completed_without_cfi" and file_id == "101"):
-                self.server.progress[file_id] = {"cfi": None, "pageNumber": None, "percentage": 25}
-            if mode == "completed_without_progress" and file_id == "101":
-                self.server.progress.pop(file_id, None)
-            if mode == "confirm_changed" and self.command == "POST":
-                fault.write_text("confirm_changed_get")
-            if mode == "confirm_changed_get" and self.command == "GET":  # the confirming read sees another CFI
-                self.server.progress[file_id] = {"cfi": "epubcfi(/6/2!/4/88/1)", "pageNumber": None, "percentage": 50}
-                fault.write_text("")
-            if mode == "progress_page_conflict":
-                self.server.progress[file_id] = {"cfi": "epubcfi(/6/2!/4/82/1)", "pageNumber": 37, "percentage": 40}
-                fault.write_text("")
-            if self.command == "POST":
-                if not isinstance(body.get("percentage"), (float, int)) or not 0 <= body["percentage"] <= 100:
-                    return self.send(400, {})
-                self.server.progress[file_id] = {"cfi": body.get("cfi"), "pageNumber": body.get("pageNumber"), "percentage": body["percentage"]}
-                return self.send(201, b"", "application/json-empty")
-            return self.send(200, self.server.progress.get(file_id, {"cfi": None, "pageNumber": None, "percentage": 0, "textUpdatedAt": None}))
+        if path == PROGRESS:
+            if self.command == "GET":
+                return self.read_progress(mode, fault)
+            if self.command == "PUT" and self.path == path:
+                return self.write_progress(mode, fault, body)
+        match = re.fullmatch(r"/api/v1/books/files/(10[1-3])/download", path)
         if match and self.command == "GET":
-            if match[2] == "progress":
-                return self.send(200, {"cfi": None, "pageNumber": None, "percentage": 0, "textUpdatedAt": None})
             if mode == "missing_remote" and match[1] == "101":
                 return self.send(404, {})
             if mode == "html_error" and match[1] == "101":
                 return self.send(200, b"<html>Login required</html>", "text/html")
-            raw = epub(9 if mode == "changed" and match[1] == "101" else int(match[1])-100)
+            raw = epub(9 if mode in ("changed", "book_merged_changed") and match[1] == "101" else int(match[1])-100)
             if match[1] == "101" and mode in ("audit_new_file", "audit_zip_file"):
                 from audit_fixtures import ordinary_zip
                 raw = changed_epub() if mode == "audit_new_file" else ordinary_zip()
@@ -366,10 +464,130 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, raw, "application/epub+zip")
         return self.send(404, {"message": "Route not implemented by local fixture"})
 
+    def read_progress(self, mode, fault):
+        match = re.fullmatch(r"(fileId|bookId)=([1-9]\d*)", self.path.partition("?")[2])
+        if not match:
+            return self.send(400, {})
+        if mode == "audit_read401":
+            fault.write_text("")
+            return self.send(401, {})
+        if mode in ("slow_progress", "confirm_wait"):
+            time.sleep(0.4)
+        if mode == "confirm_error":
+            return self.send(503, {})
+        number = int(match[2])
+        if match[1] == "bookId":
+            merged = number == 77 and mode in MERGES
+            book = next((book for book in library_books() if book["id"] == (1 if merged else number)), None)
+            if not book:
+                return self.send(404, {})
+            # Return the primary file last to catch code that assumes the first item is primary.
+            ids = [file["id"] for file in sorted(book["files"], key=lambda entry: entry["role"] == "primary")]
+            if merged and mode == "book_merged_missing":
+                ids.remove(101)
+            if number == 2 and mode != "features":
+                ids.append(102)
+        else:
+            ids = [number]
+            self.prepare_progress(number, mode, fault)
+        items = [self.server.progress.get(file_id, progress_entry(file_id)) for file_id in ids]
+        if mode == "progress_wrong_file":
+            items[0] = dict(items[0], fileId=9999)
+        if mode == "progress_bad_entry":
+            items[0] = dict(items[0], text={k: v for k, v in items[0]["text"].items() if k != "updatedAt"})
+        if mode == "progress_missing":
+            items = []
+        return self.send(200, {"items": items})
+
+    def prepare_progress(self, file_id, mode, fault):
+        progress = self.server.progress
+        at = re.fullmatch(r"progress_at_(\d+)(_seconds)?", mode)
+        if at:
+            progress[file_id] = progress_entry(file_id, f"epubcfi(/6/2!/4/{at[1]}/1)", 40,
+                                               seconds=12.5 if at[2] else None)
+        elif mode in ("progress_remote", "progress_other", "confirm_changed_get"):
+            offset = {"progress_remote": 62, "progress_other": 82, "confirm_changed_get": 88}[mode]
+            progress[file_id] = progress_entry(file_id, f"epubcfi(/6/2!/4/{offset}/1)", 50 if offset == 88 else 40)
+            fault.write_text("")
+        elif mode == "progress_metadata":
+            progress[file_id]["updatedAt"] = next_time(progress[file_id])
+            fault.write_text("")
+        elif mode == "progress_percentage_zero":
+            progress[file_id]["percentage"] = 0
+            fault.write_text("")
+        elif mode == "fb2_remote" and file_id == 202:
+            progress[file_id] = progress_entry(file_id, "epubcfi(/6/2!/4/2/2/2/1:0)", 0)
+            progress[101] = progress_entry(101, "epubcfi(/6/2!/4/62/1)", 63)
+        elif mode == "fb2_restore" and file_id == 202:
+            progress[file_id] = progress_entry(file_id, "epubcfi(/6/2!/4/2/4/1:4)", 45)
+        elif mode == "progress_range":
+            progress[file_id] = progress_entry(file_id, "epubcfi(/6/2!/4,/42/1:0,/48/1:20)", 25)
+            fault.write_text("")
+        elif mode == "progress_page":
+            current = progress.get(file_id, progress_entry(file_id))
+            progress[file_id] = progress_entry(file_id, current["text"]["cfi"], current["percentage"], page=37)
+            fault.write_text("")
+        elif mode == "progress_page_conflict":
+            progress[file_id] = progress_entry(file_id, "epubcfi(/6/2!/4/82/1)", 40, page=37)
+            fault.write_text("")
+        elif mode == "progress_without_cfi" or (mode == "completed_without_cfi" and file_id == 101):
+            progress[file_id] = progress_entry(file_id, None, 25)
+        elif mode == "progress_empty" or (mode == "completed_without_progress" and file_id == 101):
+            progress.pop(file_id, None)
+            if mode == "progress_empty":
+                fault.write_text("")
+
+    def write_progress(self, mode, fault, body):
+        writes = body.get("writes")
+        if (set(body) != {"writes"} or not isinstance(writes, list) or not 1 <= len(writes) <= 25
+                or not all(valid_text_write(write) for write in writes)
+                or len({write["fileId"] for write in writes}) != len(writes)):
+            return self.send(400, {})
+        results = []
+        for index, write in enumerate(writes):
+            file_id = write["fileId"]
+            current = self.server.progress.get(file_id, progress_entry(file_id))
+            raced = mode == "progress_superseded" or (mode == "progress_mixed" and index % 2)
+            if raced:
+                current = progress_entry(file_id, "epubcfi(/6/2!/4/88/1)", 50, stamp=next_time(current))
+            if raced or (current["updatedAt"] and server_time(current["updatedAt"]) > server_time(write["editedAt"])):
+                status = "superseded"
+            else:
+                status = "saved"
+                stamp = next_time(current)
+                current = dict(current, percentage=write["percentage"], updatedAt=stamp,
+                               text=dict(write["text"], updatedAt=stamp))
+            self.server.progress[file_id] = current
+            results.append({"fileId": file_id, "status": status, "progress": current})
+        if mode in ("uncertain_put", "lost_put_response"):
+            fault.write_text("confirm_error")
+            if mode == "lost_put_response":
+                self.close_connection = True
+                self.connection.shutdown(2)
+                self.connection.close()
+                return
+            return self.send(503, {})
+        if mode == "progress_incomplete":
+            results.pop()
+        if mode == "progress_saved_mismatch":
+            first = results[0]["progress"]
+            results[0]["progress"] = dict(first, text=dict(first["text"], cfi="epubcfi(/6/2!/4/88/1)"))
+        follow_up = {"slow_confirm": "confirm_wait", "confirm_changed": "confirm_changed_get",
+                     "audit_confirm401": "audit_read401"}
+        if mode in follow_up:
+            fault.write_text(follow_up[mode])
+        return self.send(200, {"results": results})
+
     def do_GET(self):
         self.route({})
 
     def do_POST(self):
+        self.route_json()
+
+    def do_PUT(self):
+        self.route_json()
+
+    def route_json(self):
         try:
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 65536:
@@ -387,8 +605,10 @@ def make_server(host="127.0.0.1", port=8765, fault_file=None):
     server.fault_file = fault_file
     server.refresh_count = 0
     server.progress = {}
+    server.progress_writes = []
     server.count_lock = Lock()
     server.counts = {}
+    server.request_order = []
     server.count_file = fault_file.with_name("requests.json") if fault_file else None
     return server
 

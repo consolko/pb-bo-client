@@ -1,6 +1,8 @@
 #include "client.h"
 #include "device.h"
+#include "file_executor.h"
 #include "ota.h"
+#include "preferences.h"
 #include "update.h"
 #include "launcher.h"
 #include <QCoreApplication>
@@ -71,11 +73,9 @@ int main(int argc, char **argv) {
     const QString systemLanguage = deviceLanguage();
     InterfaceTranslation translator;
     auto applyLanguage = [&](const QString &preference) { translator.apply(systemLanguage, preference); };
-    QFile preferences(data+"/preferences.json");
-    if (preferences.open(QIODevice::ReadOnly) && preferences.size() <= 2*1024*1024)
-        applyLanguage(QJsonDocument::fromJson(preferences.readAll()).object()["language"].toString());
-    else applyLanguage({});
-    Client client(QUrl(server), data, nullptr, !args.contains("--server"));
+    applyLanguage(AppPreferences(data).language());
+    FileExecutor files;
+    Client client(files, QUrl(server), data, nullptr, !args.contains("--server"));
     client.logDiagnostic("app.start",{{"executable",QString::fromLocal8Bit(argv[0])},{"data",data}});
 #ifdef POCKETBOOK_DEVICE
     if (!smoke && !offline) {
@@ -134,8 +134,8 @@ int main(int argc, char **argv) {
         QTimer::singleShot(45000, app.get(), [&app] { app->exit(2); });
         return app->exec();
     }
+    UpdateManager updater(files, &client, data, QCoreApplication::applicationFilePath());
     QQmlApplicationEngine engine;
-    UpdateManager updater(&client,data,QCoreApplication::applicationFilePath());
     engine.rootContext()->setContextProperty("updateManager",&updater);
     QObject::connect(&client, &Client::languageChanged, &engine, [&] {
         applyLanguage(client.language());

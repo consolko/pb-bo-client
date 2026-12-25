@@ -65,19 +65,18 @@ ApplicationWindow {
         return saved && saved.collection === client.collectionId ? saved : null
     }
     function scrollView() {
-        if (client.collectionsView) return collectionList
-        return activeCatalog.visible || catalog.count > 0 ? activeCatalog : catalog
+        return route === "collections" ? collectionList : activeCatalog
     }
-    function viewMode(view) { return view === coverCatalog ? "grid" : "list" }
+    function viewMode(view) { return view && view.objectName === "coverCatalog" ? "grid" : "list" }
     function viewIds(view) {
-        if (view === collectionList) return client.collections.map(item => item.id)
+        if (view && view.objectName === "collectionList") return client.collections.map(item => item.id)
         const ids = []
         for (let i = 0; i < view.count; ++i) ids.push(catalogBooks.idAt(i))
         return ids
     }
     function captureAnchor(view, ids) {
         if (view.width <= 0 || view.height <= 0 || ids.length === 0) return null
-        const grid = view === coverCatalog
+        const grid = view && view.objectName === "coverCatalog"
         const columns = grid ? Math.max(1, Math.floor(view.width / view.cellWidth)) : 1
         let row = view.indexAt(1, view.contentY + 1)
         if (row < 0) row = view.indexAt(1, view.contentY + (grid ? view.cellHeight / 2 : 20 * u))
@@ -94,7 +93,7 @@ ApplicationWindow {
             else view.positionViewAtBeginning()
             return
         }
-        const collectionIds = view === collectionList ? viewIds(view) : null
+        const collectionIds = view && view.objectName === "collectionList" ? viewIds(view) : null
         const rowFor = id => collectionIds ? collectionIds.indexOf(id) : catalogBooks.rowFor(id)
         let row = rowFor(anchor.ids[anchor.row])
         // Prefer the closest surviving item in the previous order.
@@ -108,7 +107,7 @@ ApplicationWindow {
         const item = view.itemAtIndex(row)
         const top = view.originY
         let y
-        if (view === coverCatalog) {
+        if (view && view.objectName === "coverCatalog") {
             const columns = Math.max(1, Math.floor(view.width / view.cellWidth))
             y = top + Math.floor(row / columns) * view.cellHeight
         } else if (item) y = item.y
@@ -119,8 +118,8 @@ ApplicationWindow {
     function rememberBrowseView() {
         const view = scrollView(), previous = savedBrowseView()
         const anchors = previous ? Object.assign({}, previous.anchors) : {}
-        if (view.visible && !browseRestorePending) anchors[viewMode(view)] = captureAnchor(view, viewIds(view))
-        const saved = {collection: client.collectionId, draft: search.text, grid: coverGrid, anchors: anchors}
+        if (view && view.visible && !browseRestorePending) anchors[viewMode(view)] = captureAnchor(view, viewIds(view))
+        const saved = {collection: client.collectionId, draft: searchBar.query, grid: coverGrid, anchors: anchors}
         browseViews[browseKey()] = saved
         return saved
     }
@@ -132,12 +131,12 @@ ApplicationWindow {
             browseRestorePending = false
             if (client.detailVisible || settings || syncView) return
             const view = scrollView()
-            restoreAnchor(view, anchors && anchors[viewMode(view)], direction)
+            if (view) restoreAnchor(view, anchors && anchors[viewMode(view)], direction)
         })
     }
     function restoreBrowseView(saved) {
         browseViews[browseKey()] = saved
-        search.text = saved ? saved.draft : client.offlineOnly ? client.localQuery : client.catalogQuery
+        searchBar.query = saved ? saved.draft : client.offlineOnly ? client.localQuery : client.catalogQuery
         if (!client.offlineOnly && !client.collectionsView) coverGrid = saved ? saved.grid : false
         scheduleBrowseRestore(saved ? saved.anchors : null, 0)
     }
@@ -156,18 +155,21 @@ ApplicationWindow {
         scheduleBrowseRestore(saved.anchors, 0)
     }
     function captureLibraryAnchor() {
-        if (libraryAnchors || browseRestorePending) return
-        const ids = viewIds(catalog)
-        libraryAnchors = {list: captureAnchor(catalog, ids), grid: captureAnchor(coverCatalog, ids), revision: browseRestoreRevision}
+        const view = scrollView()
+        if (!client.offlineOnly || !view || browseRestorePending) return
+        if (libraryAnchors && libraryAnchors.view === view && libraryAnchors.revision === browseRestoreRevision) return
+        libraryAnchors = {anchor: captureAnchor(view, viewIds(view)), view: view, revision: browseRestoreRevision}
     }
     function restoreLibraryAnchor() {
-        Qt.callLater(function() {
-            const anchors = libraryAnchors
-            libraryAnchors = null
-            if (!anchors || anchors.revision !== browseRestoreRevision || !client.offlineOnly) return
-            if (anchors.list) restoreAnchor(catalog, anchors.list, 0)
-            if (anchors.grid) restoreAnchor(coverCatalog, anchors.grid, 0)
-        })
+        // Several resets can finish before ListView has laid out the new rows.
+        // Keep the first visible book until the whole group of resets has settled.
+        Qt.callLater(applyLibraryAnchor)
+    }
+    function applyLibraryAnchor() {
+        const saved = libraryAnchors
+        libraryAnchors = null
+        if (saved && saved.anchor && saved.revision === browseRestoreRevision && saved.view && saved.view === scrollView())
+            restoreAnchor(saved.view, saved.anchor, 0)
     }
     readonly property var updater: typeof updateManager === "undefined" ? null : updateManager
     Connections {
@@ -179,18 +181,41 @@ ApplicationWindow {
     }
     property bool fullDescription: false
     property bool coverGrid: false
-    readonly property var activeCatalog: coverGrid && !client.offlineOnly ? coverCatalog : catalog
+    readonly property var activeCatalog: pageLoader.item && ["catalog", "coverCatalog"].includes(pageLoader.item.objectName) ? pageLoader.item : null
+    readonly property var collectionList: pageItem("collectionList")
+    readonly property var detailScroll: pageItem("detailScroll")
+    readonly property var syncList: pageItem("syncList")
+    readonly property var syncDetails: pageItem("syncDetails")
+    readonly property var connectionPage: pageItem("connectionScroll")
+    readonly property var settingsScroll: pageItem("settingsScroll")
+    function pageItem(name) { return pageLoader.item && pageLoader.item.objectName === name ? pageLoader.item : null }
     property real savedCatalogY: 0
     property int pendingFileId: 0
     property bool formatDownload: false
     readonly property var languageCodes: ["system"].concat(client.languageCodes)
-    property bool settings: false
-    property bool syncView: false
+    property string section: "browse"
+    property string settingsOrigin: "browse"
+    readonly property bool settings: ["settings", "connection", "folders"].includes(section)
+    readonly property bool syncView: section === "sync" || (settings && settingsOrigin === "sync")
+    readonly property string route: settings ? section : client.detailVisible ? "book" : syncView ?
+        (syncBookKey ? "syncDetail" : "syncList") : client.collectionsView ? "collections" :
+        (coverGrid && !client.offlineOnly && catalogCount > 0 ? "grid" : "list")
+    property real settingsY: 0
+    property real syncListY: 0
+    property real syncDetailY: 0
+    property real detailY: 0
     readonly property string syncFilter: client.syncFilter
     property string syncBookKey: ""
     readonly property var catalogBooks: client.books
+    property int catalogCount: catalogBooks.rowCount ? catalogBooks.rowCount() : catalogBooks.length
+    Connections {
+        target: window.catalogBooks.rowCount ? window.catalogBooks : null
+        function onModelReset() { window.catalogCount = window.catalogBooks.rowCount() }
+        function onRowsInserted() { window.catalogCount = window.catalogBooks.rowCount() }
+        function onRowsRemoved() { window.catalogCount = window.catalogBooks.rowCount() }
+    }
     readonly property var detailData: client.detail
-    readonly property var syncData: client.syncSummary
+    readonly property var syncData: route === "syncList" ? client.syncSummary : ({})
     readonly property var detailFormat: (detailData.files || []).find(file => file.id === detailData.fileId) || ({})
     readonly property var pendingFormat: (detailData.files || []).find(file => file.id === pendingFileId) || ({})
     property var selectedSyncBook: ({})
@@ -198,23 +223,10 @@ ApplicationWindow {
     property int selectedSyncFileId: 0
     readonly property int selectedSyncFileIndex: syncFiles.findIndex(file => file.fileId === selectedSyncFileId)
     readonly property var selectedSyncFile: syncFiles[selectedSyncFileIndex] || ({})
-    readonly property var syncFormatCounts: {
-        const counts = {}
-        for (const file of syncFiles) counts[file.format] = (counts[file.format] || 0) + 1
-        return counts
-    }
-    function syncFileLabel(file, includeStatus) {
-        const parts = [file.format]
-        if (includeStatus) parts.push(file.label)
-        if (syncFormatCounts[file.format] > 1) {
-            if (file.filename) parts.push(file.filename)
-            if (file.sizeLabel) parts.push(file.sizeLabel)
-        }
-        return parts.join(" · ")
-    }
     onSyncBookKeyChanged: {
         selectedSyncFileId = 0
-        refreshSyncBook()
+        if (syncBookKey && route === "syncDetail") refreshSyncBook()
+        if (!syncBookKey) selectedSyncBook = ({})
     }
     function refreshSyncBook() {
         const book = syncBookKey ? client.syncBookDetails(syncBookKey) : ({})
@@ -223,12 +235,13 @@ ApplicationWindow {
             || files.find(file => file.state === book.state) || files[0]
         selectedSyncFileId = selected ? selected.fileId : 0
         selectedSyncBook = book
+        if (syncBookKey && !book.key) syncBookKey = ""
     }
     readonly property bool loginRequired: !client.authenticated && !client.hasSavedSession
-    property bool addingConnection: false
+    readonly property bool addingConnection: section === "connection"
     property bool connectionFromSettings: false
-    property bool browsingFolders: false
-    property string folderPath: "/mnt/ext1"
+    readonly property bool browsingFolders: section === "folders"
+    property string folderPath: client.storageRoot
     property real keyboardSpace: Qt.inputMethod.visible ? Math.max(Qt.inputMethod.keyboardRectangle.height, height * 0.4) : 0
     font.pixelSize: 18 * u
 
@@ -239,14 +252,15 @@ ApplicationWindow {
         && (!uiMessage.fileId || (client.detailVisible ? uiMessage.fileId === detailData.fileId
             : uiContext !== "sync" || !syncBookKey || uiMessage.fileId === selectedSyncFileId))
     onUiContextChanged: Qt.callLater(function() { client.setUiContext(window.uiContext) })
-    onSyncViewChanged: if (syncView) client.syncFilter = "all"
+
     Connections { target: Qt.application; function onStateChanged() { if (Qt.application.state === Qt.ApplicationActive) client.refreshRecents() } }
     function showFile(fileId) {
         rememberBrowseView()
-        savedCatalogY = activeCatalog.contentY
+        if (activeCatalog) savedCatalogY = activeCatalog.contentY
+        if (syncDetails) syncDetailY = syncDetails.contentItem.contentY
         fullDescription = false
         client.showSyncFile(fileId)
-        detailScroll.contentItem.contentY = 0
+        detailY = 0
     }
     function primaryLabel(book) {
         if (!book.downloaded) return book.needsRepair ? qsTranslate("BookOrbit", "Download again") : qsTranslate("BookOrbit", "Download ") + (book.format || "")
@@ -266,17 +280,17 @@ ApplicationWindow {
     function submitSearch() {
         Qt.inputMethod.hide()
         if (client.offlineOnly) {
-            client.searchDownloaded(search.text)
+            client.searchDownloaded(searchBar.query)
             scheduleBrowseRestore(null, 0)
-        } else client.refresh(0, search.text)
+        } else client.refresh(0, searchBar.query)
     }
-    function clearSearch() { search.text = ""; submitSearch() }
+    function clearSearch() { searchBar.query = ""; submitSearch() }
     function showBook(id) {
         rememberBrowseView()
-        savedCatalogY = activeCatalog.contentY
+        if (activeCatalog) savedCatalogY = activeCatalog.contentY
         fullDescription = false
         client.showDetail(id)
-        detailScroll.contentItem.contentY = 0
+        detailY = 0
     }
     function chooseFormat(download) {
         pendingFileId = window.detailData.fileId || 0
@@ -293,33 +307,26 @@ ApplicationWindow {
             label += " · " + progress.toLocaleString(Qt.locale(), "f", progress % 1 === 0 ? 0 : 1) + " %"
         return label
     }
-    function editionText() {
-        const d = window.detailData, lines = []
-        function field(name, value) { if (value) lines.push(name + ": " + value) }
-        field(qsTranslate("BookOrbit", "My rating"), d.rating ? d.rating + " / 5" : "")
-        field(qsTranslate("BookOrbit", "Publisher"), d.publisher)
-        field(qsTranslate("BookOrbit", "Published"), d.publishedDate || d.publishedYear)
-        field(qsTranslate("BookOrbit", "Language"), ({ru:qsTranslate("BookOrbit", "Russian"), en:qsTranslate("BookOrbit", "English"), de:qsTranslate("BookOrbit", "German"), fr:qsTranslate("BookOrbit", "French")})[d.language] || d.language)
-        field(qsTranslate("BookOrbit", "Page count"), d.pageCount ? d.pageCount + qsTranslate("BookOrbit", " pages") : "")
-        field("ISBN", d.isbn13 || d.isbn10)
-        field(qsTranslate("BookOrbit", "Library"), d.libraryName)
-        field(qsTranslate("BookOrbit", "Genres"), (d.genres || []).join(", "))
-        field(qsTranslate("BookOrbit", "Tags"), (d.tags || []).join(", "))
-        const series = d.seriesMemberships || []
-        if (series.length > 0) field(qsTranslate("BookOrbit", "Series"), series.map(s => s.seriesName + (s.seriesIndex ? " · № " + s.seriesIndex : "")).join("; "))
-        for (const rating of d.communityRatings || []) field(qsTranslate("BookOrbit", "Rating: ") + rating.provider, rating.rating)
-        return lines.join("\n")
-    }
     function showUpdates() {
-        settings = true
+        if (!updater) return
+        if (!settings) editConnection()
+        const target = settingsScroll
         Qt.callLater(function() {
+            if (!target || target !== settingsScroll || section !== "settings") return
             settingsScroll.contentItem.contentY = Math.max(0, Math.min(settingsScroll.contentHeight - settingsScroll.height,
-                settingsScroll.contentItem.contentY + checkUpdateAction.mapToItem(settingsScroll.contentItem, 0, 0).y))
+                settingsScroll.contentItem.contentY + settingsScroll.updateAction.mapToItem(settingsScroll.contentItem, 0, 0).y))
         })
     }
+    function openPopup() {
+        if (settingsScroll) return settingsScroll.openPopup
+        if (syncDetails && syncDetails.filePopup.visible) return syncDetails.filePopup
+        if (filterLoader.item && filterLoader.item.filterPopup.visible) return filterLoader.item.filterPopup
+        return null
+    }
     function pageContent(direction) {
-        if (formatDialog.visible || syncFileSelector.popup.visible || progressDialog.visible || Qt.inputMethod.visible || settings || client.busy) return
-        const target = client.detailVisible ? detailScroll.contentItem : syncView ? (syncBookKey ? syncDetails.contentItem : syncList) : client.collectionsView ? collectionList : activeCatalog
+        if (formatDialog.visible || openPopup() || progressDialog.visible || Qt.inputMethod.visible || settings || client.busy) return
+        const target = client.detailVisible ? (detailScroll && detailScroll.contentItem) : syncView ? (syncBookKey ? (syncDetails && syncDetails.contentItem) : syncList) : client.collectionsView ? collectionList : activeCatalog
+        if (!target) return
         const top = target.originY === undefined ? 0 : target.originY
         const bottom = top + Math.max(0, target.contentHeight-target.height)
         const edge = direction > 0 ? target.contentY >= bottom-1 : target.contentY <= top+1
@@ -333,129 +340,86 @@ ApplicationWindow {
         if (saved.query !== undefined) {
             restoreBrowseView(saved.navigation && saved.navigation.draft !== undefined ? saved.navigation : savedBrowseView())
             savedCatalogY = saved.catalogY
-            Qt.callLater(function() { detailScroll.contentItem.contentY = saved.detailY })
+            detailY = saved.detailY
+            restorePageOffset()
         } else client.showCollectionList()
     }
-    function revealField(field) {
-        if (!settings || !field || !field.activeFocus || !field.mapToItem) return
-        const y = field.mapToItem(settingsScroll, 0, 0).y
-        const bottom = y + field.height + 12 * u
-        if (bottom > settingsScroll.height)
-            settingsScroll.contentItem.contentY += bottom - settingsScroll.height
-        else if (y < 12 * u)
-            settingsScroll.contentItem.contentY = Math.max(0, settingsScroll.contentItem.contentY + y - 12 * u)
+    function rememberPage() {
+        if (activeCatalog || collectionList) rememberBrowseView()
+        if (detailScroll) detailY = detailScroll.contentItem.contentY
+        if (syncList) syncListY = syncList.contentY
+        if (syncDetails) syncDetailY = syncDetails.contentItem.contentY
+        if (section === "settings" && settingsScroll) settingsY = settingsScroll.contentItem.contentY
     }
-
+    function restorePageOffset() {
+        const page = pageLoader.item
+        const pageRoute = route
+        Qt.callLater(function() {
+            if (!page || page !== pageLoader.item || pageRoute !== route) return
+            switch (pageRoute) {
+            case "book": page.contentItem.contentY = detailY; break
+            case "settings": page.contentItem.contentY = settingsY; break
+            case "syncList": page.contentY = syncListY; break
+            case "syncDetail": page.contentItem.contentY = syncDetailY; break
+            }
+        })
+    }
+    function openSync() {
+        if (section !== "sync") {
+            rememberPage()
+            client.syncFilter = "all"
+            syncListY = 0
+        }
+        syncBookKey = ""
+        section = "sync"
+    }
+    function openSyncBook(key) {
+        rememberPage()
+        syncDetailY = 0
+        syncBookKey = key
+    }
     function editConnection() {
-        addingConnection = false
-        settings = true
+        rememberPage()
+        if (!settings) { settingsOrigin = section; settingsY = 0 }
+        section = "settings"
     }
+    function openFolders() { rememberPage(); section = "folders" }
+    function closeFolders() { section = "settings" }
     function connectionForm(fresh) {
+        rememberPage()
         connectionFromSettings = settings
-        server.text = fresh ? "https://" : client.server
-        username.text = fresh ? "" : client.username
-        password.text = ""
-        addingConnection = true
-        settings = true
-        settingsScroll.contentItem.contentY = 0
+        if (!settings) settingsOrigin = section
+        section = "connection"
+        connectionPage.initialize(fresh)
     }
     function back() {
         if (formatDialog.visible) { formatDialog.close(); return }
-        if (syncFileSelector.popup.visible) { syncFileSelector.popup.close(); return }
+        const popup = openPopup()
+        if (popup) { popup.close(); return }
         if (Qt.inputMethod.visible) { Qt.inputMethod.hide(); return }
         if (addingConnection) {
-            addingConnection = false
-            settings = connectionFromSettings
-            password.text = ""
+            section = connectionFromSettings ? "settings" : settingsOrigin
+            restorePageOffset()
             return
         }
         if (client.progressConflict) { if (!client.busy) client.dismissConflict(); return }
-        if (browsingFolders) { browsingFolders = false; return }
-        if (syncView && !settings && !client.detailVisible) {
-            if (syncBookKey) syncBookKey = ""
-            else syncView = false
-            return
-        }
-        if (settings) { settings = false; password.text = ""; Qt.inputMethod.hide() }
-        else if (client.detailVisible) {
+        if (browsingFolders) { closeFolders(); return }
+        if (settings) { section = settingsOrigin; return }
+        if (client.detailVisible) {
             client.closeDetail()
-            const saved = savedBrowseView()
-            if (saved && saved.anchors[viewMode(scrollView())]) scheduleBrowseRestore(saved.anchors, 0)
-            else Qt.callLater(function() { activeCatalog.contentY = savedCatalogY })
+        } else if (syncView) {
+            if (syncBookKey) {
+                // Both pages share the sync context. A late reply still belongs to the closed card.
+                if (client.busy) client.dismissConflict()
+                syncBookKey = ""
+            } else section = "browse"
         }
         else if (client.collectionId > 0 && !client.busy) window.backCollection()
         else if (!client.busy) Qt.quit()
     }
-    component Action: Button {
-        id: action
-        implicitHeight: action.icon.source.toString().length ? 48 * window.u : Math.max(48 * window.u, contentItem.implicitHeight + padding * 2)
-        font.pixelSize: 17 * window.u
-        padding: 10 * window.u
-        Accessible.name: text
-        ToolTip.text: text
-        ToolTip.visible: hovered && icon.source.toString().length > 0
-        ToolTip.delay: 600
-        background: Rectangle {
-            color: action.down || action.checked ? (action.icon.source.toString().length ? "#dddddd" : "black") : "white"
-            border.color: action.enabled ? "black" : "#999999"
-            border.width: action.activeFocus ? 3 : 1
-            radius: 3 * window.u
-        }
-        contentItem: Item {
-            implicitWidth: action.icon.source.toString().length ? 28 * window.u : buttonText.implicitWidth
-            implicitHeight: action.icon.source.toString().length ? 28 * window.u : Math.max(buttonText.implicitHeight, 28 * window.u)
-            Text {
-                id: buttonText
-                objectName: action.objectName + "Label"
-                anchors.fill: parent
-                visible: !action.icon.source.toString().length
-                text: action.text
-                textFormat: Text.PlainText
-                wrapMode: Text.Wrap
-                font: action.font
-                color: !action.enabled ? "#777777" : (action.down || action.checked ? "white" : "black")
-                horizontalAlignment: Text.AlignHCenter
-                verticalAlignment: Text.AlignVCenter
-            }
-            Image {
-                objectName: action.objectName + "Icon"
-                anchors.centerIn: parent
-                width: 28 * window.u; height: width
-                source: action.icon.source
-                visible: source.toString().length > 0
-                sourceSize.width: width; sourceSize.height: height
-                opacity: action.enabled ? 1 : 0.4
-                Accessible.ignored: true
-            }
-        }
-    }
-    component Choice: ComboBox {
-        id: choice
-        implicitHeight: 48 * window.u
-        font.pixelSize: 17 * window.u
-        padding: 10 * window.u
-        background: Rectangle { color: "white"; border.color: "black"; border.width: choice.activeFocus ? 3 : 1; radius: 3 * window.u }
-        delegate: ItemDelegate {
-            required property var modelData
-            required property int index
-            width: choice.width; implicitHeight: 48 * window.u
-            text: modelData; font.pixelSize: 16 * window.u
-            highlighted: choice.highlightedIndex === index
-            Accessible.name: text
-        }
-    }
-    component Field: TextField {
-        Layout.fillWidth: true
-        implicitHeight: 48 * window.u
-        font.pixelSize: 18 * window.u
-        enabled: !client.busy
-        selectByMouse: true
-        onAccepted: Qt.inputMethod.hide()
-        onActiveFocusChanged: if (activeFocus) Qt.callLater(window.revealField, this)
-        color: "black"
-        background: Rectangle { color: "white"; border.color: "black"; border.width: parent.activeFocus ? 3 : 1 }
-    }
+
     ColumnLayout {
+        id: mainLayout
         anchors.fill: parent
         anchors.margins: Math.round(20 * window.u)
         spacing: 12 * window.u
@@ -476,38 +440,39 @@ ApplicationWindow {
             objectName: "header"
             Layout.fillWidth: true
             Text { text: window.browsingFolders ? qsTranslate("BookOrbit", "Book folder") : (window.addingConnection ? qsTranslate("BookOrbit", "Connection") : (window.settings ? qsTranslate("BookOrbit", "Settings") : client.detailVisible ? qsTranslate("BookOrbit", "About this book") : window.syncView ? (window.syncBookKey ? qsTranslate("BookOrbit", "Reading position") : qsTranslate("BookOrbit", "Sync")) : "BookOrbit")); font.pixelSize: 29 * window.u; font.bold: true; Layout.fillWidth: true }
-            Action {
+            ReaderButton {
+                unit: window.u
                 objectName: "syncButton"
                 visible: !window.settings && !window.syncView && !client.detailVisible
                 text: qsTranslate("BookOrbit", "Sync")
                 icon.source: "qrc:/icons/sync.svg"
                 Accessible.name: qsTranslate("BookOrbit", "Open sync for downloaded books")
                 enabled: !client.busy && client.authenticated
-                onClicked: { window.syncView = true; window.syncBookKey = "" }
+                onClicked: window.openSync()
             }
-            Action {
+            ReaderButton {
+                unit: window.u
                 objectName: "loginButton"
                 text: qsTranslate("BookOrbit", "Sign in")
-                visible: !window.browsingFolders && (window.loginRequired || window.addingConnection && (server.text.trim().replace(/\/+$/, "") !== client.server || username.text.trim() !== client.username))
-                enabled: !client.busy && (!window.addingConnection || username.text.length > 0 && (password.text.length > 0 || client.hasSavedSession && username.text === client.username && server.text === client.server))
+                visible: !window.browsingFolders && (window.loginRequired || !!window.connectionPage && window.connectionPage.accountChanged)
+                enabled: !client.busy && (!window.addingConnection || !!window.connectionPage && window.connectionPage.canSubmit)
                 onClicked: {
-                    if (window.addingConnection) {
-                        client.login(server.text, username.text, password.text)
-                        password.text = ""
-                        Qt.inputMethod.hide()
-                    } else window.connectionForm(false)
+                    if (window.connectionPage) window.connectionPage.submit()
+                    else window.connectionForm(false)
                 }
             }
-            Action {
+            ReaderButton {
+                unit: window.u
                 objectName: "navigationButton"
                 text: window.settings || client.detailVisible || window.syncView ? qsTranslate("BookOrbit", "Back") : qsTranslate("BookOrbit", "Settings")
                 icon.source: window.settings || client.detailVisible || window.syncView ? "" : "qrc:/icons/settings.svg"
                 enabled: !client.busy
                 onClicked: window.settings || client.detailVisible || window.syncView ? window.back() : window.editConnection()
             }
-            Action { objectName: "exitButton"; visible: !window.settings && !window.syncView && !client.detailVisible; text: qsTranslate("BookOrbit", "Close application"); icon.source: "qrc:/icons/exit.svg"; enabled: !client.busy; onClicked: Qt.quit() }
+            ReaderButton { unit: window.u; objectName: "exitButton"; visible: !window.settings && !window.syncView && !client.detailVisible; text: qsTranslate("BookOrbit", "Close application"); icon.source: "qrc:/icons/exit.svg"; enabled: !client.busy; onClicked: Qt.quit() }
         }
-        Action {
+        ReaderButton {
+            unit: window.u
             objectName: "updateNotification"
             visible: !window.settings && !!window.updater && window.updater.state === "available"
             text: qsTranslate("BookOrbit", "Available version: %1").arg(window.updater ? window.updater.availableVersion : "")
@@ -517,6 +482,8 @@ ApplicationWindow {
         Text {
             Layout.fillWidth: true
             visible: window.settings
+            objectName: "settingsAccountLabel"
+            textFormat: Text.PlainText
             text: client.username + " · " + client.server
             font.pixelSize: 14 * window.u
             color: "#444444"
@@ -549,848 +516,122 @@ ApplicationWindow {
             font.pixelSize: 14 * window.u
             Accessible.name: text
         }
-        ScrollView {
-            id: settingsScroll
-            objectName: "settingsScroll"
-            visible: window.settings && !window.browsingFolders
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            Layout.bottomMargin: window.keyboardSpace
-            clip: true
-            contentWidth: availableWidth
-            ColumnLayout {
-                width: parent.width
-                spacing: 8 * window.u
-                ColumnLayout {
-                    visible: window.addingConnection
-                    Layout.fillWidth: true
-                    spacing: 8 * window.u
-                Text { text: qsTranslate("BookOrbit", "Server address"); font.pixelSize: 16 * window.u }
-                Field { id: server; objectName: "serverField"; inputMethodHints: Qt.ImhUrlCharactersOnly; Accessible.name: qsTranslate("BookOrbit", "Server address") }
-                Text { text: qsTranslate("BookOrbit", "Username"); font.pixelSize: 16 * window.u }
-                Field { id: username; objectName: "usernameField"; inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText; Accessible.name: qsTranslate("BookOrbit", "Username") }
-                Text { text: qsTranslate("BookOrbit", "Sign-in password"); font.pixelSize: 16 * window.u }
-                Field { id: password; objectName: "passwordField"; echoMode: showPassword.checked ? TextInput.Normal : TextInput.Password; inputMethodHints: Qt.ImhSensitiveData | Qt.ImhNoPredictiveText; Accessible.name: qsTranslate("BookOrbit", "Password") }
-                CheckBox {
-                    id: showPassword
-                    objectName: "showPassword"
-                    text: qsTranslate("BookOrbit", "Show password")
-                    font.pixelSize: 16 * window.u
-                    implicitHeight: 44 * window.u
-                    enabled: !client.busy
-                    onVisibleChanged: if (!visible) checked = false
-                }
-                Text {
-                    text: client.hasSavedSession ? qsTranslate("BookOrbit", "A token is saved on this device to restore your session. Your password is not saved.") : qsTranslate("BookOrbit", "After sign-in, the app will try to save a session token. Your password is not saved.")
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u; color: "#444444"
-                }
-                }
-                ColumnLayout {
-                    visible: !window.addingConnection
-                    Layout.fillWidth: true
-                    spacing: 8 * window.u
-                    Text { text: qsTranslate("BookOrbit", "Interface language"); font.pixelSize: 18 * window.u; font.bold: true }
-                    Choice {
-                        objectName: "languageSelector"
-                        Layout.fillWidth: true
-                        model: [qsTranslate("BookOrbit", "Follow system")].concat(client.languageNames)
-                        currentIndex: window.languageCodes.indexOf(client.language)
-                        Accessible.name: qsTranslate("BookOrbit", "Interface language")
-                        enabled: !client.busy
-                        onActivated: index => { client.setLanguage(window.languageCodes[index]); currentIndex = Qt.binding(function() { return window.languageCodes.indexOf(client.language) }) }
-                    }
-                    Item { Layout.preferredHeight: 10 * window.u }
-                    Text { text: qsTranslate("BookOrbit", "Saved connections"); font.pixelSize: 18 * window.u; font.bold: true }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        ComboBox {
-                            Layout.fillWidth: true
-                            implicitHeight: 48 * window.u
-                            font.pixelSize: 15 * window.u
-                            model: client.accounts
-                            currentIndex: client.accounts.indexOf(client.username + " · " + client.server)
-                            enabled: !client.busy && count > 0
-                            Accessible.name: qsTranslate("BookOrbit", "Saved connections")
-                            displayText: count > 0 ? currentText : qsTranslate("BookOrbit", "No connections yet")
-                            onActivated: client.selectAccount(currentIndex)
-                        }
-                        Action { objectName: "addConnection"; text: qsTranslate("BookOrbit", "Add"); enabled: !client.busy; onClicked: window.connectionForm(true) }
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: 8 * window.u
-                        Action {
-                            objectName: "connectButton"
-                            text: qsTranslate("BookOrbit", "Connect"); Layout.fillWidth: true; Layout.preferredWidth: 1
-                            enabled: !client.busy && client.accounts.length > 0 && !client.authenticated
-                            onClicked: client.hasSavedSession ? client.restoreSession() : window.connectionForm(false)
-                        }
-                        Action {
-                            objectName: "logoutButton"
-                            text: qsTranslate("BookOrbit", "Sign out"); Layout.fillWidth: true; Layout.preferredWidth: 1
-                            enabled: !client.busy && (client.authenticated || client.hasSavedSession)
-                            onClicked: client.logout()
-                        }
-                    }
-                    Item { Layout.preferredHeight: 10 * window.u }
-                Text { text: qsTranslate("BookOrbit", "Book download folder"); font.pixelSize: 18 * window.u; font.bold: true }
-                Text { text: client.downloadDirectory; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; font.pixelSize: 14 * window.u }
-                Action { text: qsTranslate("BookOrbit", "Choose folder…"); Layout.fillWidth: true; enabled: !client.busy; onClicked: { Qt.inputMethod.hide(); window.browsingFolders = true } }
-                Text { text: qsTranslate("BookOrbit", "For new downloads. Books already downloaded will stay where they are."); Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u; color: "#444444" }
-                Action {
-                    objectName: "verifyLibraryButton"
-                    text: qsTranslate("BookOrbit", "Verify library files")
-                    Layout.fillWidth: true
-                    enabled: !client.busy && client.authenticated
-                    onClicked: client.verifyLibrary()
-                }
-                Text {
-                    text: qsTranslate("BookOrbit", "Compares downloaded files with BookOrbit by downloading their contents. Books and reading positions are kept unchanged")
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u; color: "#444444"
-                }
-                CheckBox {
-                    text: qsTranslate("BookOrbit", "Write diagnostic log")
-                    checked: client.diagnosticLogging
-                    enabled: !client.busy
-                    onClicked: client.setDiagnosticLogging(checked)
-                }
-                Text { objectName: "diagnosticPath"; text: client.diagnosticLogPath; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; font.pixelSize: 14 * window.u; color: "#444444" }
-                Text {
-                    text: client.diagnosticError
-                    visible: text.length > 0; textFormat: Text.PlainText
-                    Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u
-                }
-                ColumnLayout {
-                    visible: window.updater !== null
-                    Layout.fillWidth: true
-                    spacing: 8 * window.u
-                    Item { Layout.preferredHeight: 12 * window.u }
-                    Text { text: qsTranslate("BookOrbit", "Application updates"); font.pixelSize: 18 * window.u; font.bold: true }
-                    Text {
-                        text: qsTranslate("BookOrbit", "Installed version: %1").arg(window.updater ? window.updater.version : "")
-                        Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u
-                    }
-                    Text {
-                        visible: !!window.updater && window.updater.lastChecked.length > 0
-                        text: qsTranslate("BookOrbit", "Last checked: %1").arg(window.updater ? window.updater.lastChecked : "")
-                        Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u
-                    }
-                    CheckBox {
-                        text: qsTranslate("BookOrbit", "Check at startup when connected")
-                        checked: !!window.updater && window.updater.automatic
-                        enabled: !client.busy
-                        font.pixelSize: 16 * window.u; implicitHeight: 48 * window.u
-                        onClicked: window.updater.automatic = checked
-                    }
-                    Text {
-                        objectName: "updateMessage"
-                        text: window.updater ? window.updater.message : ""
-                        visible: text.length > 0; textFormat: Text.PlainText
-                        Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u
-                        Accessible.role: Accessible.StaticText; Accessible.name: text
-                    }
-                    Action {
-                        id: checkUpdateAction
-                        objectName: "checkUpdateButton"
-                        text: window.updater && window.updater.state === "checking" ? qsTranslate("BookOrbit", "Checking updates…") : qsTranslate("BookOrbit", "Check for updates")
-                        Layout.fillWidth: true
-                        enabled: !client.busy && !!window.updater && ["idle", "error", "available"].indexOf(window.updater.state) >= 0
-                        onClicked: window.updater.check()
-                    }
-                    Action {
-                        objectName: "downloadUpdateButton"
-                        text: qsTranslate("BookOrbit", "Download update"); Layout.fillWidth: true
-                        visible: !!window.updater && window.updater.state === "available"
-                        enabled: !client.busy
-                        onClicked: window.updater.download()
-                    }
-                    Action {
-                        text: qsTranslate("BookOrbit", "Cancel update download"); Layout.fillWidth: true
-                        visible: !!window.updater && ["checking", "downloading", "verifying"].indexOf(window.updater.state) >= 0
-                        onClicked: window.updater.cancel()
-                    }
-                    Action {
-                        objectName: "installUpdateButton"
-                        text: window.updater && ["unconfirmed", "cleanup_pending"].indexOf(window.updater.state) >= 0 ? qsTranslate("BookOrbit", "Finish update") : qsTranslate("BookOrbit", "Install and close"); Layout.fillWidth: true
-                        visible: !!window.updater && window.updater.canInstall
-                        enabled: !client.busy
-                        onClicked: window.updater.install()
-                    }
-                    Text {
-                        text: qsTranslate("BookOrbit", "Available version: %1").arg(window.updater ? window.updater.availableVersion : "")
-                        visible: !!window.updater && window.updater.availableVersion.length > 0
-                        Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u; font.bold: true
-                    }
-                    ProgressBar {
-                        Layout.fillWidth: true
-                        visible: !!window.updater && window.updater.state === "downloading"
-                        value: window.updater ? window.updater.progress : 0
-                        Accessible.name: qsTranslate("BookOrbit", "Update download progress")
-                    }
-                    Text {
-                        visible: !!window.updater && window.updater.availableVersion.length > 0
-                        text: window.updater && window.updater.state === "downloading"
-                            ? qsTranslate("BookOrbit", "%1% · %2 / %3 KB").arg(Math.round(window.updater.progress * 100)).arg(Math.round(window.updater.progress * window.updater.archiveBytes / 1024)).arg(Math.ceil(window.updater.archiveBytes / 1024))
-                            : qsTranslate("BookOrbit", "Download size: %1 KB").arg(window.updater ? Math.ceil(window.updater.archiveBytes / 1024) : 0)
-                        Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u
-                    }
-                    Text {
-                        objectName: "updateNotes"
-                        text: window.updater ? window.updater.notes : ""
-                        visible: text.length > 0; textFormat: Text.PlainText
-                        Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 15 * window.u
-                    }
-                }
-                }
-            }
-        }
-        ColumnLayout {
-            visible: window.browsingFolders
-            Layout.fillWidth: true
-            Layout.fillHeight: true
-            spacing: 12 * window.u
-            Text { text: qsTranslate("BookOrbit", "Internal storage"); font.pixelSize: 18 * window.u; font.bold: true }
-            Text { text: window.folderPath; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; font.pixelSize: 15 * window.u; Accessible.name: qsTranslate("BookOrbit", "Current folder: ") + text }
-            Action {
-                text: qsTranslate("BookOrbit", "↑ Parent folder"); Layout.fillWidth: true
-                enabled: window.folderPath !== "/mnt/ext1"
-                onClicked: window.folderPath = window.folderPath.slice(0, window.folderPath.lastIndexOf("/"))
-            }
-            ListView {
-                id: folders
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                spacing: 8 * window.u
-                model: client.directories(window.folderPath)
-                ScrollBar.vertical: ScrollBar { }
-                delegate: Action {
-                    required property var modelData
-                    width: folders.width
-                    text: modelData.name + "  ›"
-                    Accessible.name: qsTranslate("BookOrbit", "Open folder ") + modelData.name
-                    onClicked: window.folderPath = modelData.path
-                    contentItem: Text {
-                        text: parent.text; font: parent.font; color: parent.down ? "white" : "black"
-                        elide: Text.ElideMiddle; verticalAlignment: Text.AlignVCenter
-                    }
-                }
-                Text { anchors.centerIn: parent; width: parent.width; visible: folders.count === 0; text: qsTranslate("BookOrbit", "No accessible subfolders"); wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; font.pixelSize: 17 * window.u }
-            }
-            Action {
-                text: qsTranslate("BookOrbit", "Download to this folder"); Layout.fillWidth: true
-                onClicked: { if (client.setDownloadDirectory(window.folderPath)) window.browsingFolders = false }
-            }
-            Action { text: qsTranslate("BookOrbit", "Cancel"); Layout.fillWidth: true; onClicked: window.browsingFolders = false }
-        }
         RowLayout {
             visible: !window.settings && !window.syncView && !client.detailVisible
             Layout.fillWidth: true
             spacing: 8 * window.u
-            Action { objectName: "downloadsTab"; text: qsTranslate("BookOrbit", "Downloads"); checked: client.offlineOnly; Layout.fillWidth: true; enabled: !client.busy; onClicked: window.selectTab(0) }
-            Action { objectName: "catalogTab"; text: qsTranslate("BookOrbit", "Catalog"); checked: !client.offlineOnly && !client.collectionsView && client.collectionId === 0; Layout.fillWidth: true; enabled: !client.busy; onClicked: window.selectTab(1) }
-            Action { objectName: "collectionsTab"; text: qsTranslate("BookOrbit", "Collections"); checked: client.collectionsView || client.collectionId > 0; Layout.fillWidth: true; enabled: !client.busy; onClicked: window.selectTab(2) }
+            ReaderButton { unit: window.u; objectName: "downloadsTab"; text: qsTranslate("BookOrbit", "Downloads"); checked: client.offlineOnly; Layout.fillWidth: true; enabled: !client.busy; onClicked: window.selectTab(0) }
+            ReaderButton { unit: window.u; objectName: "catalogTab"; text: qsTranslate("BookOrbit", "Catalog"); checked: !client.offlineOnly && !client.collectionsView && client.collectionId === 0; Layout.fillWidth: true; enabled: !client.busy; onClicked: window.selectTab(1) }
+            ReaderButton { unit: window.u; objectName: "collectionsTab"; text: qsTranslate("BookOrbit", "Collections"); checked: client.collectionsView || client.collectionId > 0; Layout.fillWidth: true; enabled: !client.busy; onClicked: window.selectTab(2) }
         }
         RowLayout {
             visible: !window.settings && !window.syncView && !client.detailVisible && client.collectionId > 0
             Layout.fillWidth: true
-            Action { text: qsTranslate("BookOrbit", "‹ Back"); enabled: !client.busy; onClicked: window.backCollection() }
+            ReaderButton { unit: window.u; text: qsTranslate("BookOrbit", "‹ Back"); enabled: !client.busy; onClicked: window.backCollection() }
             Text { text: client.collectionName; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight; font.bold: true; font.pixelSize: 20 * window.u }
         }
-        RowLayout {
-            visible: !window.settings && !window.syncView && !client.collectionsView && !client.detailVisible
-            Layout.fillWidth: true
-            Field { id: search; objectName: "searchField"; placeholderText: qsTranslate("BookOrbit", "Title, author or series"); onAccepted: window.submitSearch() }
-            Action { objectName: "searchButton"; text: qsTranslate("BookOrbit", "Search"); enabled: !client.busy && (client.offlineOnly || client.authenticated); onClicked: window.submitSearch() }
-            Action { objectName: "clearSearch"; text: qsTranslate("BookOrbit", "Clear"); visible: search.text.length > 0; enabled: !client.busy; onClicked: window.clearSearch() }
-            RowLayout {
-                visible: !client.offlineOnly
-                spacing: 0
-                Action {
-                    objectName: "listViewButton"
-                    text: qsTranslate("BookOrbit", "List"); icon.source: "qrc:/icons/list.svg"
-                    checkable: true; autoExclusive: true; checked: !window.coverGrid
-                    Accessible.role: Accessible.RadioButton
-                    Accessible.checked: checked
-                    enabled: !client.busy
-                    onClicked: window.selectCoverMode(false)
-                }
-                Action {
-                    objectName: "coverViewButton"
-                    text: qsTranslate("BookOrbit", "Covers"); icon.source: "qrc:/icons/grid.svg"
-                    checkable: true; autoExclusive: true; checked: window.coverGrid
-                    Accessible.role: Accessible.RadioButton
-                    Accessible.checked: checked
-                    enabled: !client.busy
-                    onClicked: window.selectCoverMode(true)
-                }
-            }
+        CatalogSearch {
+            id: searchBar
+            appWindow: window
         }
         Text {
             objectName: "localCount"
             visible: client.offlineOnly && !window.settings && !window.syncView && !client.detailVisible && client.localQuery.length > 0
-            text: qsTranslate("BookOrbit", "Found: ") + catalog.count
+            text: qsTranslate("BookOrbit", "Found: %1").arg(activeCatalog ? activeCatalog.count : 0)
             font.pixelSize: 14 * window.u
         }
-        ColumnLayout {
-            visible: window.syncView && !window.settings && !client.detailVisible && !window.syncBookKey
+        Loader {
+            id: filterLoader
+            active: window.route === "syncList"
+            visible: active
             Layout.fillWidth: true
-            spacing: 10 * window.u
-            Text { text: client.username + " · " + client.server; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.WrapAnywhere; font.pixelSize: 14 * window.u }
-            Text { objectName: "syncSummaryText"; text: qsTranslate("BookOrbit", "Synced: ") + window.syncData.synced + qsTranslate("BookOrbit", " of ") + window.syncData.total; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 22 * window.u; font.bold: true }
-            Text { text: qsTranslate("BookOrbit", "Downloaded book positions · last sync results"); Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u; color: "#444444" }
-            Text { text: qsTranslate("BookOrbit", "Waiting: ") + window.syncData.waiting + qsTranslate("BookOrbit", " · needs attention: ") + window.syncData.attention; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 15 * window.u }
-            RowLayout {
-                Layout.fillWidth: true
-                Text { text: qsTranslate("BookOrbit", "Show:"); font.pixelSize: 16 * window.u }
-                Choice {
-                    objectName: "syncFilter"; Layout.fillWidth: true
-                    function bindSelection() { currentIndex = Qt.binding(function() { return ["all", "waiting", "attention", "synced"].indexOf(client.syncFilter) }) }
-                    onModelChanged: Qt.callLater(bindSelection)
-                    model: [qsTranslate("BookOrbit", "All (") + window.syncData.total + ")", qsTranslate("BookOrbit", "Waiting (") + window.syncData.waiting + ")", qsTranslate("BookOrbit", "Needs attention (") + window.syncData.attention + ")", qsTranslate("BookOrbit", "Synced (") + window.syncData.synced + ")"]
-                    currentIndex: ["all", "waiting", "attention", "synced"].indexOf(window.syncFilter)
-                    Accessible.name: qsTranslate("BookOrbit", "Filter sync status")
-                    onActivated: index => { client.syncFilter = ["all", "waiting", "attention", "synced"][index]; bindSelection(); syncList.contentY = 0 }
-                }
+            sourceComponent: SyncFilters {
+                appWindow: window
+                onFilterSelected: if (window.syncList) window.syncList.contentY = 0
             }
         }
-        ListView {
-            id: syncList
-            objectName: "syncList"
-            visible: window.syncView && !window.settings && !client.detailVisible && !window.syncBookKey
-            Layout.fillWidth: true; Layout.fillHeight: true
-            clip: true
-            model: client.syncModel
-            ScrollBar.vertical: ScrollBar { }
-            delegate: ItemDelegate {
-                required property var modelData
-                objectName: "syncBook-" + modelData.key
-                width: syncList.width; height: syncRow.implicitHeight + 28 * window.u
-                enabled: !client.busy
-                onClicked: { window.syncBookKey = modelData.key; syncDetails.contentItem.contentY = 0 }
-                Accessible.name: modelData.title + ", " + modelData.label
-                background: Rectangle { color: parent.down ? "#dddddd" : "white"; Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#aaaaaa" } }
-                contentItem: RowLayout {
-                    id: syncRow
-                    spacing: 14 * window.u
-                    Text { text: modelData.state === "synced" ? "✓" : modelData.state === "conflict" ? "?" : "!"; font.pixelSize: 24 * window.u; Layout.preferredWidth: 25 * window.u; Accessible.ignored: true }
-                    ColumnLayout {
-                        Layout.fillWidth: true; spacing: 4 * window.u
-                        Text { text: modelData.title; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight; font.pixelSize: 21 * window.u; font.bold: true }
-                        Text { text: modelData.author; textFormat: Text.PlainText; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; maximumLineCount: 1; elide: Text.ElideRight; font.pixelSize: 14 * window.u; color: "#444444" }
-                        Text { text: modelData.label + " · " + (modelData.files.length > 1 ? qsTranslate("BookOrbit", "Files: ") + modelData.files.length : modelData.files[0].format); Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u }
-                    }
-                    Text { text: "›"; font.pixelSize: 22 * window.u; Accessible.ignored: true }
+        Loader {
+            id: pageLoader
+            objectName: "pageLoader"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.bottomMargin: window.settings && !window.browsingFolders ? window.keyboardSpace : 0
+            sourceComponent: {
+                switch (window.route) {
+                case "settings": return settingsPage
+                case "connection": return loginPage
+                case "folders": return folderPage
+                case "book": return bookPage
+                case "syncList": return syncListPage
+                case "syncDetail": return syncDetailPage
+                case "collections": return collectionsPage
+                case "grid": return gridPage
+                default: return listPage
                 }
             }
-            Text {
-                anchors.centerIn: parent; width: parent.width
-                visible: syncList.count === 0
-                text: window.syncData.total === 0 ? qsTranslate("BookOrbit", "Nothing to sync yet.\nDownload an EPUB or FB2 from the catalog.") : qsTranslate("BookOrbit", "No more books in this group.")
-                wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; font.pixelSize: 19 * window.u
+            onLoaded: {
+                if (["collections", "list", "grid"].includes(window.route)) {
+                    const saved = window.savedBrowseView()
+                    window.scheduleBrowseRestore(saved ? saved.anchors : null, 0)
+                } else {
+                    if (window.route === "syncDetail") window.refreshSyncBook()
+                    window.restorePageOffset()
+                }
+                mainLayout.forceActiveFocus()
             }
+            Component { id: settingsPage; SettingsPage { appWindow: window } }
+            Component { id: loginPage; ConnectionForm { unit: window.u } }
+            Component {
+                id: folderPage
+                FolderPage {
+                    unit: window.u
+                    path: window.folderPath
+                    onPathRequested: next => window.folderPath = next
+                    onFinished: window.closeFolders()
+                }
+            }
+            Component { id: bookPage; BookDetails { appWindow: window } }
+            Component { id: syncListPage; SyncList { appWindow: window } }
+            Component { id: syncDetailPage; SyncDetails { appWindow: window } }
+            Component { id: collectionsPage; CollectionList { appWindow: window } }
+            Component { id: listPage; CatalogList { appWindow: window; searchText: searchBar.query } }
+            Component { id: gridPage; CatalogGrid { appWindow: window } }
         }
-        ScrollView {
-            id: syncDetails
-            objectName: "syncDetails"
-            visible: window.syncView && !window.settings && !client.detailVisible && window.syncBookKey.length > 0
-            Layout.fillWidth: true; Layout.fillHeight: true
-            clip: true; contentWidth: availableWidth
-            ColumnLayout {
-                width: syncDetails.availableWidth; spacing: 16 * window.u
-                Text { text: window.selectedSyncBook.title || qsTranslate("BookOrbit", "Book unavailable"); textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 24 * window.u; font.bold: true }
-                Choice {
-                    id: syncFileSelector
-                    objectName: "syncFileSelector"
-                    visible: window.syncFiles.length > 1
-                    Layout.fillWidth: true; Layout.minimumWidth: 0
-                    enabled: !client.busy
-                    function bindSelection() { currentIndex = Qt.binding(function() { return window.selectedSyncFileIndex }) }
-                    onModelChanged: Qt.callLater(bindSelection)
-                    model: window.syncFiles.map(file => window.syncFileLabel(file, true))
-                    currentIndex: window.selectedSyncFileIndex
-                    displayText: qsTranslate("BookOrbit", "Format: ") + window.syncFileLabel(window.selectedSyncFile, false)
-                    Accessible.name: displayText
-                    contentItem: Text {
-                        text: syncFileSelector.displayText
-                        textFormat: Text.PlainText
-                        font: syncFileSelector.font
-                        color: syncFileSelector.enabled ? "black" : "#777777"
-                        verticalAlignment: Text.AlignVCenter
-                        elide: Text.ElideMiddle
-                    }
-                    onActivated: index => {
-                        window.selectedSyncFileId = window.syncFiles[index].fileId
-                        bindSelection()
-                    }
-                    delegate: ItemDelegate {
-                        id: syncFileOption
-                        required property string modelData
-                        required property int index
-                        objectName: "syncFileOption-" + index
-                        width: syncFileSelector.width
-                        implicitHeight: Math.max(48 * window.u, contentItem.implicitHeight + topPadding + bottomPadding)
-                        text: modelData
-                        font.pixelSize: 16 * window.u
-                        highlighted: syncFileSelector.highlightedIndex === index
-                        Accessible.name: text
-                        background: Rectangle { color: syncFileOption.highlighted || syncFileOption.down ? "black" : "white" }
-                        contentItem: Text {
-                            text: syncFileOption.text
-                            textFormat: Text.PlainText
-                            wrapMode: Text.Wrap
-                            verticalAlignment: Text.AlignVCenter
-                            font: syncFileOption.font
-                            color: syncFileOption.highlighted || syncFileOption.down ? "white" : "black"
-                        }
-                    }
-                }
-                ColumnLayout {
-                    id: syncFileDetails
-                    readonly property var file: window.selectedSyncFile
-                    visible: !!syncFileDetails.file.fileId
-                    Layout.fillWidth: true; spacing: 12 * window.u
-                    Text {
-                        visible: window.syncFiles.length === 1
-                        text: qsTranslate("BookOrbit", "Format: ") + (syncFileDetails.file.format || "")
-                        textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap
-                        font.pixelSize: 15 * window.u; color: "#444444"
-                    }
-                    Text { objectName: "syncState-" + syncFileDetails.file.fileId; text: syncFileDetails.file.label || ""; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 21 * window.u; font.bold: true }
-                    Text { text: syncFileDetails.file.reason || ""; textFormat: Text.PlainText; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 18 * window.u }
-                    Text { text: syncFileDetails.file.checkedAt ? qsTranslate("BookOrbit", "Last attempt: ") + syncFileDetails.file.checkedAt : ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u; color: "#444444" }
-                    Action { objectName: "choosePosition-" + syncFileDetails.file.fileId; visible: syncFileDetails.file.state === "conflict"; text: qsTranslate("BookOrbit", "Choose position"); Layout.fillWidth: true; checked: true; enabled: !client.busy; onClicked: client.inspectConflict(syncFileDetails.file.fileId) }
-                    Action { objectName: "syncConnectNetwork-" + syncFileDetails.file.fileId; visible: syncFileDetails.file.state === "network"; text: qsTranslate("BookOrbit", "Connect to network"); Layout.fillWidth: true; enabled: !client.busy; onClicked: client.connectForSync() }
-                    Action { objectName: "retrySync-" + syncFileDetails.file.fileId; text: qsTranslate("BookOrbit", "Sync reading position"); visible: syncFileDetails.file.state !== "file" && syncFileDetails.file.state !== "conflict"; Layout.fillWidth: true; enabled: !client.busy && client.authenticated; onClicked: client.syncFile(syncFileDetails.file.fileId) }
-                    Action {
-                        objectName: "syncAbout-" + syncFileDetails.file.fileId
-                        text: syncFileDetails.file.state === "file" ? qsTranslate("BookOrbit", "Open file details") : qsTranslate("BookOrbit", "About this book")
-                        Layout.fillWidth: true; enabled: !client.busy
-                        onClicked: {
-                            window.fullDescription = false
-                            client.showSyncFile(syncFileDetails.file.fileId)
-                            detailScroll.contentItem.contentY = 0
-                        }
-                    }
-                    Action { objectName: "syncReadLocal-" + syncFileDetails.file.fileId; text: qsTranslate("BookOrbit", "Read locally"); visible: !!syncFileDetails.file.available; Layout.fillWidth: true; enabled: !client.busy; onClicked: client.openFile(syncFileDetails.file.fileId, false) }
-                }
-            }
-        }
-        Text { visible: window.syncView && !window.settings && !client.detailVisible && !window.syncBookKey && window.syncData.unsupported > 0; text: qsTranslate("BookOrbit", "Other books without position sync support: ") + window.syncData.unsupported; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u }
-        Action { objectName: "syncAllStatusButton"; visible: window.syncView && !window.settings && !client.detailVisible && !window.syncBookKey; text: client.busy ? qsTranslate("BookOrbit", "Syncing books…") : qsTranslate("BookOrbit", "Sync all books"); Layout.fillWidth: true; checked: true; enabled: !client.busy && client.authenticated && window.syncData.total > 0; onClicked: client.syncAll() }
-        Text { objectName: "batchProgress"; visible: client.syncBatch.running; text: qsTranslate("BookOrbit", "Files completed: ") + client.syncBatch.completed + qsTranslate("BookOrbit", " of ") + client.syncBatch.total; Layout.fillWidth: true; font.pixelSize: 16 * window.u }
-        Action {
+        Text { visible: window.syncView && !window.settings && !client.detailVisible && !window.syncBookKey && window.syncData.unsupported > 0; text: qsTranslate("BookOrbit", "Other books without position sync support: %1").arg(window.syncData.unsupported || 0); Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u }
+        ReaderButton { unit: window.u; objectName: "syncAllStatusButton"; visible: window.syncView && !window.settings && !client.detailVisible && !window.syncBookKey; text: client.busy ? qsTranslate("BookOrbit", "Syncing books…") : qsTranslate("BookOrbit", "Sync all books"); Layout.fillWidth: true; checked: true; enabled: !client.busy && client.authenticated && window.syncData.total > 0; onClicked: client.syncAll() }
+        Text { objectName: "batchProgress"; visible: client.syncBatch.running; text: qsTranslate("BookOrbit", "Files completed: %1 of %2").arg(client.syncBatch.completed).arg(client.syncBatch.total); Layout.fillWidth: true; font.pixelSize: 16 * window.u }
+        ReaderButton {
+            unit: window.u
             objectName: "stopSync"; visible: client.syncBatch.running; Layout.fillWidth: true
             text: client.syncBatch.stopRequested ? qsTranslate("BookOrbit", "Stopping after the current file…") : qsTranslate("BookOrbit", "Stop after current file")
             enabled: !client.syncBatch.stopRequested; onClicked: client.stopSyncAfterCurrent()
         }
-        ListView {
-            id: collectionList
-            objectName: "collectionList"
-            visible: !window.settings && !window.syncView && client.collectionsView && !client.detailVisible
-            Layout.fillWidth: true; Layout.fillHeight: true
-            clip: true
-            model: client.collections
-            ScrollBar.vertical: ScrollBar { }
-            delegate: ItemDelegate {
-                required property var modelData
-                objectName: "collection-" + modelData.id
-                width: collectionList.width
-                height: (modelData.isOwner ? 66 : 84) * window.u
-                onClicked: client.openCollection(modelData.id, modelData.name)
-                enabled: !client.busy
-                background: Rectangle { color: parent.down ? "#dddddd" : "white"; Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#aaaaaa" } }
-                contentItem: RowLayout {
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        Text { text: modelData.name; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight; font.pixelSize: 21 * window.u }
-                        Text { text: qsTranslate("BookOrbit", "Shared collection"); visible: !modelData.isOwner; font.pixelSize: 14 * window.u; color: "#444444" }
-                    }
-                    Text { text: modelData.bookCount + "  ›"; font.pixelSize: 18 * window.u }
-                }
-                Accessible.name: modelData.name + qsTranslate("BookOrbit", ", books: ") + modelData.bookCount
-            }
-            Text { anchors.centerIn: parent; width: parent.width; visible: collectionList.count === 0 && !client.busy; text: client.authenticated ? (client.canRetry ? qsTranslate("BookOrbit", "Could not load collections.\nTap Retry.") : qsTranslate("BookOrbit", "No collections available yet")) : qsTranslate("BookOrbit", "Sign in to view collections"); wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; font.pixelSize: 19 * window.u }
-        }
-        ListView {
-            id: catalog
-            objectName: "catalog"
-            visible: !window.settings && !window.syncView && !client.detailVisible && !client.collectionsView && (!window.coverGrid || client.offlineOnly || count === 0)
-            Layout.fillWidth: true; Layout.fillHeight: true
-            clip: true
-            model: window.catalogBooks
-            spacing: Math.round(6 * window.u)
-            ScrollBar.vertical: ScrollBar { }
-            delegate: ItemDelegate {
-                id: bookRow
-                required property var model
-                readonly property var modelData: model
-                required property int index
-                objectName: "book-" + modelData.bookId
-                width: catalog.width
-                // Fractional row edges leave hairlines in the firmware's software renderer.
-                height: Math.ceil(Math.max(130 * window.u, implicitContentHeight + topPadding + bottomPadding))
-                padding: 0; topPadding: Math.round(8 * window.u); bottomPadding: Math.round(10 * window.u)
-                enabled: !client.busy
-                onClicked: window.showBook(modelData.bookId)
-                Accessible.name: qsTranslate("BookOrbit", "About this book: ") + modelData.title + ", " + window.readStatusLabel(modelData)
-                background: Rectangle {
-                    color: bookRow.down ? "#dddddd" : "white"
-                    Rectangle { anchors.fill: parent; visible: bookRow.visualFocus; color: "transparent"; border.color: "black"; border.width: 2 }
-                    Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: "#aaaaaa" }
-                }
-                contentItem: RowLayout {
-                    spacing: 14 * window.u
-                    Rectangle {
-                        objectName: "cover-" + modelData.bookId
-                        Layout.alignment: Qt.AlignTop
-                        Layout.preferredWidth: 70 * window.u; Layout.preferredHeight: 105 * window.u
-                        color: "#eeeeee"
-                        Text { anchors.centerIn: parent; visible: cover.status !== Image.Ready; text: qsTranslate("BookOrbit", "Book"); font.pixelSize: 13 * window.u; color: "#555555" }
-                        Image { id: cover; anchors.fill: parent; source: { const revision = client.coverRevision; return client.coverUrl(modelData.bookId) }
-                            fillMode: Image.PreserveAspectFit; verticalAlignment: Image.AlignTop; cache: true; asynchronous: true; sourceSize.width: 240; sourceSize.height: 320 }
-                    }
-                    ColumnLayout {
-                        Layout.fillWidth: true; Layout.minimumHeight: 105 * window.u; Layout.alignment: Qt.AlignTop; spacing: 4 * window.u
-                        Text { objectName: "title-" + modelData.bookId; text: modelData.title; Layout.fillWidth: true; textFormat: Text.PlainText; font.pixelSize: 21 * window.u; font.bold: true; maximumLineCount: 2; wrapMode: Text.Wrap; elide: Text.ElideRight }
-                        Text { objectName: "author-" + modelData.bookId; text: modelData.author; visible: text.trim().length > 0; textFormat: Text.PlainText; Layout.fillWidth: true; font.pixelSize: 15 * window.u; elide: Text.ElideRight }
-                        Text { objectName: "reading-" + modelData.bookId; text: window.readStatusLabel(modelData); visible: text.length > 0; Layout.fillWidth: true; font.pixelSize: 14 * window.u; elide: Text.ElideRight }
-                        Text { text: qsTranslate("BookOrbit", "Details saved on this device"); visible: client.offlineOnly; Layout.fillWidth: true; font.pixelSize: 12 * window.u; wrapMode: Text.Wrap }
-                        Item { Layout.fillHeight: true }
-                        Text {
-                            text: modelData.hasConflict ? qsTranslate("BookOrbit", "Choose a position") : modelData.pendingProgress ? qsTranslate("BookOrbit", "Position waiting to be applied") : modelData.localFormats ? modelData.localFormats + qsTranslate("BookOrbit", " · on device") : modelData.formats || qsTranslate("BookOrbit", "No book files")
-                            Layout.fillWidth: true; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight; font.pixelSize: 13 * window.u
-                        }
-                    }
-                    Item {
-                        Layout.alignment: Qt.AlignTop
-                        Layout.preferredWidth: bookAction.implicitWidth
-                        Layout.preferredHeight: 105 * window.u
-                        Action {
-                            id: bookAction
-                            anchors.bottom: parent.bottom
-                            objectName: "bookAction-" + modelData.bookId
-                            text: !modelData.downloaded ? (modelData.needsRepair ? qsTranslate("BookOrbit", "Retry") : qsTranslate("BookOrbit", "Download")) : !modelData.readable ? qsTranslate("BookOrbit", "About this book") : modelData.remoteFileChanged ? qsTranslate("BookOrbit", "Local") : modelData.hasConflict ? qsTranslate("BookOrbit", "Choose") : modelData.pendingProgress ? qsTranslate("BookOrbit", "Check") : qsTranslate("BookOrbit", "Read", "Open a book")
-                            icon.source: modelData.downloaded ? "" : "qrc:/icons/download.svg"
-                            Accessible.name: (modelData.downloaded ? text : modelData.needsRepair ? qsTranslate("BookOrbit", "Download again") : qsTranslate("BookOrbit", "Download")) + ": " + modelData.title
-                            enabled: !client.busy && (modelData.downloaded || modelData.supported && client.authenticated)
-                            onClicked: window.quickAction(modelData, index)
-                        }
-                    }
-                }
-            }
-            Column {
-                anchors.centerIn: parent; width: parent.width - 20 * window.u; spacing: 14 * window.u
-                visible: catalog.count === 0 && !client.busy
-                Text {
-                    width: parent.width
-                    text: client.offlineOnly ? (client.localQuery.length ? qsTranslate("BookOrbit", "No results for your search.") : qsTranslate("BookOrbit", "No downloaded books yet.\nChoose a book from the catalog.")) : !client.authenticated ? qsTranslate("BookOrbit", "Sign in to download books.") : client.canRetry ? qsTranslate("BookOrbit", "Could not load books.\nTap Retry.") : client.catalogQuery.length ? qsTranslate("BookOrbit", "No results for your search.") : client.collectionId > 0 ? qsTranslate("BookOrbit", "No books available in this collection yet.") : qsTranslate("BookOrbit", "No books available in the catalog yet.")
-                    wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter; font.pixelSize: 19 * window.u; color: "#444444"
-                }
-                Action { visible: search.text.length > 0; anchors.horizontalCenter: parent.horizontalCenter; text: qsTranslate("BookOrbit", "Clear search"); enabled: !client.busy; onClicked: window.clearSearch() }
-            }
-        }
-        GridView {
-            id: coverCatalog
-            objectName: "coverCatalog"
-            visible: !window.settings && !window.syncView && !client.detailVisible && !client.collectionsView && !client.offlineOnly && window.coverGrid && count > 0
-            Layout.fillWidth: true; Layout.fillHeight: true
-            clip: true
-            model: window.catalogBooks
-            cellWidth: Math.floor(width / 3)
-            cellHeight: Math.round(270 * window.u)
-            ScrollBar.vertical: ScrollBar { }
-            delegate: ItemDelegate {
-                id: coverTile
-                required property var model
-                readonly property var modelData: model
-                objectName: "gridBook-" + modelData.bookId
-                width: coverCatalog.cellWidth; height: coverCatalog.cellHeight
-                padding: 8 * window.u
-                enabled: !client.busy
-                onClicked: window.showBook(modelData.bookId)
-                Accessible.name: qsTranslate("BookOrbit", "About this book: ") + modelData.title + ", " + modelData.author + ", " + window.readStatusLabel(modelData) + (modelData.downloaded ? qsTranslate("BookOrbit", ", downloaded") : "")
-                background: Rectangle {
-                    color: coverTile.down ? "#dddddd" : "white"
-                    border.width: coverTile.visualFocus ? 2 : 0; border.color: "black"
-                }
-                contentItem: Column {
-                    spacing: 8 * window.u
-                    Rectangle {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        width: Math.min(parent.width, 140 * window.u); height: 210 * window.u
-                        color: "#eeeeee"; border.color: "#aaaaaa"
-                        Text {
-                            objectName: "gridPlaceholder-" + modelData.bookId
-                            anchors.centerIn: parent; width: parent.width - 16 * window.u
-                            visible: gridCover.status !== Image.Ready
-                            text: qsTranslate("BookOrbit", "No cover"); wrapMode: Text.Wrap; horizontalAlignment: Text.AlignHCenter
-                            font.pixelSize: 15 * window.u; color: "#444444"
-                        }
-                        Image {
-                            id: gridCover
-                            objectName: "gridCover-" + modelData.bookId
-                            anchors.fill: parent; anchors.margins: 1
-                            source: { const revision = client.coverRevision; return client.coverUrl(modelData.bookId) }
-                            fillMode: Image.PreserveAspectFit; cache: true; asynchronous: true; sourceSize.width: 240; sourceSize.height: 320
-                            Accessible.ignored: true
-                        }
-                        Rectangle {
-                            anchors.bottom: parent.bottom; width: parent.width; height: 24 * window.u
-                            visible: modelData.downloaded
-                            color: "white"; border.color: "black"
-                            Text { anchors.centerIn: parent; text: qsTranslate("BookOrbit", "Downloaded"); font.pixelSize: 12 * window.u; font.bold: true }
-                        }
-                    }
-                    Text {
-                        width: parent.width; height: 36 * window.u
-                        text: modelData.title; textFormat: Text.PlainText; font.pixelSize: 15 * window.u
-                        horizontalAlignment: Text.AlignHCenter; wrapMode: Text.Wrap
-                        maximumLineCount: 2; elide: Text.ElideRight
-                    }
-                }
-            }
-        }
-        ScrollView {
-            id: detailScroll
-            objectName: "detailScroll"
-            visible: !window.settings && client.detailVisible
-            Layout.fillWidth: true; Layout.fillHeight: true
-            clip: true; contentWidth: availableWidth
-            ColumnLayout {
-                width: detailScroll.availableWidth
-                spacing: 14 * window.u
-                RowLayout {
-                    Layout.fillWidth: true; spacing: 16 * window.u
-                    Rectangle {
-                        objectName: "detailCoverFrame"
-                        Layout.alignment: Qt.AlignTop
-                        Layout.preferredWidth: 180 * window.u; Layout.preferredHeight: 280 * window.u
-                        color: "white"; border.color: "#777777"
-                        Text { anchors.centerIn: parent; visible: detailCover.status !== Image.Ready; text: qsTranslate("BookOrbit", "No cover"); font.pixelSize: 15 * window.u }
-                        Image { id: detailCover; anchors.fill: parent; anchors.margins: 1
-                            source: { const revision = client.coverRevision; return client.coverUrl(window.detailData.bookId || 0) }
-                            fillMode: Image.PreserveAspectFit; cache: true; asynchronous: true; sourceSize.width: 240; sourceSize.height: 320
-                            Accessible.name: qsTranslate("BookOrbit", "Cover: ") + (window.detailData.title || "")
-                        }
-                    }
-                    ColumnLayout {
-                        Layout.fillWidth: true; Layout.minimumWidth: 0
-                        Layout.minimumHeight: 280 * window.u; Layout.alignment: Qt.AlignTop; spacing: 8 * window.u
-                        Text { objectName: "detailTitle"; text: window.detailData.title || ""; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; font.bold: true; font.pixelSize: 23 * window.u }
-                        Text { text: window.detailData.subtitle || ""; textFormat: Text.PlainText; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u }
-                        Text { text: window.detailData.author || ""; visible: text.length > 0; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 17 * window.u }
-                        Text { text: (window.detailData.seriesName || "") + (window.detailData.seriesIndex ? " · № " + window.detailData.seriesIndex : ""); textFormat: Text.PlainText; visible: !!window.detailData.seriesName; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u }
-                        Text { objectName: "detailEdition"; text: window.editionText(); textFormat: Text.PlainText; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; horizontalAlignment: Text.AlignLeft; font.pixelSize: 14 * window.u }
-                        Item { Layout.fillHeight: true; Layout.minimumHeight: 8 * window.u }
-                        Text { objectName: "detailReading"; text: window.readStatusLabel(window.detailData); visible: text.length > 0; Layout.fillWidth: true; horizontalAlignment: Text.AlignLeft; font.bold: true; font.pixelSize: 14 * window.u; wrapMode: Text.Wrap }
-                        ProgressBar {
-                            id: detailProgress
-                            objectName: "detailProgress"
-                            Layout.fillWidth: true; implicitHeight: 7 * window.u
-                            from: 0; to: 100
-                            visible: typeof window.detailData.readingProgress === "number" && isFinite(window.detailData.readingProgress) && window.detailData.readingProgress >= 0 && window.detailData.readingProgress <= 100
-                            value: visible ? window.detailData.readingProgress : 0
-                            Accessible.name: qsTranslate("BookOrbit", "Reading progress in BookOrbit")
-                            background: Rectangle { color: "#cccccc"; radius: 3 * window.u }
-                            contentItem: Item {
-                                Rectangle { width: parent.width * detailProgress.position; height: parent.height; color: "black"; radius: 3 * window.u }
-                            }
-                        }
-                        Action {
-                            Layout.fillWidth: true
-                            objectName: "formatButton"
-                            font.pixelSize: 14 * window.u
-                            visible: (window.detailData.files || []).length > 1
-                            text: qsTranslate("BookOrbit", "Format: ") + (window.detailFormat.format || qsTranslate("BookOrbit", "no files")) + (window.detailFormat.sizeLabel ? " · " + window.detailFormat.sizeLabel : "") + "  ▾"
-                            enabled: !client.busy
-                            onClicked: window.chooseFormat(false)
-                        }
-                        Text { objectName: "detailDownloadState"; text: window.detailData.downloaded ? qsTranslate("BookOrbit", "Downloaded to this device") : window.detailData.needsRepair ? qsTranslate("BookOrbit", "Local file missing or damaged") : qsTranslate("BookOrbit", "File not downloaded yet"); Layout.fillWidth: true; horizontalAlignment: Text.AlignLeft; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u }
-                        Text { text: window.detailData.remoteFileChanged ? qsTranslate("BookOrbit", "Server file differs") : window.detailData.hasConflict ? qsTranslate("BookOrbit", "Positions differ") : window.detailData.pendingProgress ? qsTranslate("BookOrbit", "Incoming position has not been applied yet") : ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u; font.bold: true }
-                        Action {
-                            Layout.fillWidth: true
-                            objectName: "downloadButton"
-                            font.bold: true; font.pixelSize: 18 * window.u
-                            text: window.primaryLabel(window.detailData)
-                            visible: !window.detailData.downloaded || !!window.detailData.readable
-                            enabled: !client.busy && (window.detailData.downloaded || !!window.detailData.supported)
-                            onClicked: {
-                                if (!window.detailData.downloaded) { if (client.authenticated) client.downloadSelected(); else window.editConnection() }
-                                else if (window.detailData.hasConflict && !window.detailData.remoteFileChanged) client.inspectConflict(window.detailData.fileId)
-                                else client.openSelected(false)
-                            }
-                        }
-                    }
-                }
-                Text { text: !window.detailData.supported && window.detailData.format ? qsTranslate("BookOrbit", "The file exceeds the 100 MiB download limit.") : !window.detailData.readable && window.detailData.format ? qsTranslate("BookOrbit", "Available to download; opening this format from the app is not supported yet.") : window.detailData.format && window.detailData.format !== "EPUB" && window.detailData.format !== "FB2" ? qsTranslate("BookOrbit", "Position sync is not supported for this format yet.") : window.detailData.format === "FB2" ? qsTranslate("BookOrbit", "Experimental FB2 sync: prose books, including covers and long sections. Unsupported structures keep their progress unchanged.") : ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u }
-                Text { objectName: "fileCheckResult"; text: window.detailData.remoteFileChanged ? qsTranslate("BookOrbit", "The server file differs. Progress sync is paused") : window.detailData.syncResult || ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u }
-                Text { text: window.detailData.hasConflict ? qsTranslate("BookOrbit", "The reader and BookOrbit have different positions. Choose which position to use.") : window.detailData.pendingProgress ? qsTranslate("BookOrbit", "The incoming position has not been applied yet. Close all books in the built-in reader and sync again.") : ""; visible: !window.detailData.remoteFileChanged && text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u }
-                Action { objectName: "redownloadButton"; text: qsTranslate("BookOrbit", "Download again"); visible: !!window.detailData.remoteFileChanged; Layout.fillWidth: true; enabled: !client.busy && client.authenticated; onClicked: client.downloadSelected() }
-                Action { objectName: "readReaderPosition"; text: qsTranslate("BookOrbit", "Read from reader position"); visible: !!window.detailData.hasConflict && !!window.detailData.readable && !!window.detailData.downloaded; Layout.fillWidth: true; enabled: !client.busy; onClicked: client.openSelected(false) }
-                Action { objectName: "reconcilePositions"; text: qsTranslate("BookOrbit", "Sync reading position"); visible: !!window.detailData.canSync; Layout.fillWidth: true; enabled: !client.busy && client.authenticated; onClicked: client.syncSelected() }
-                Text { text: window.detailData.notice || ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u; color: "#444444" }
-                Text {
-                    id: description
-                    objectName: "detailDescription"
-                    text: window.detailData.description || (window.detailData.detailed ? qsTranslate("BookOrbit", "No description in BookOrbit") : qsTranslate("BookOrbit", "Details not loaded yet"))
-                    textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 18 * window.u
-                    maximumLineCount: window.fullDescription ? 100000 : 6; elide: Text.ElideRight
-                }
-                Action { objectName: "descriptionToggle"; text: window.fullDescription ? qsTranslate("BookOrbit", "Collapse description") : qsTranslate("BookOrbit", "Read more"); visible: window.fullDescription || description.truncated; onClicked: window.fullDescription = !window.fullDescription }
-                Action { text: window.detailData.detailed ? qsTranslate("BookOrbit", "Refresh details") : qsTranslate("BookOrbit", "Load details"); visible: client.offlineOnly || !!window.detailData.notice; enabled: !client.busy && client.authenticated; onClicked: client.refreshDetail() }
-                Text { text: qsTranslate("BookOrbit", "Personal note"); visible: !!window.detailData.personalNote; font.bold: true; font.pixelSize: 20 * window.u }
-                Text { text: window.detailData.personalNote || ""; textFormat: Text.PlainText; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 17 * window.u }
-                Text { text: qsTranslate("BookOrbit", "In my collections"); visible: (window.detailData.collections || []).length > 0; font.bold: true; font.pixelSize: 20 * window.u }
-                Repeater {
-                    model: window.detailData.collections || []
-                    Action {
-                        required property var modelData
-                        text: modelData.name + "  ›"; Layout.fillWidth: true; enabled: !client.busy
-                        onClicked: { window.syncView = false; client.openCollection(modelData.id, modelData.name, window.savedCatalogY, detailScroll.contentItem.contentY, window.rememberBrowseView()) }
-                    }
-                }
-            }
-        }
         RowLayout {
             visible: !window.settings && !window.syncView && !client.offlineOnly && !client.collectionsView && !client.detailVisible
             Layout.fillWidth: true
-            Action { objectName: "previousPage"; text: "‹"; Layout.preferredWidth: 100 * window.u; Accessible.name: qsTranslate("BookOrbit", "Previous page"); enabled: !client.busy && client.authenticated && (client.page > 0 || activeCatalog.contentY > 1); onClicked: window.pageContent(-1) }
-            Text { objectName: "catalogRange"; text: client.total === 0 ? qsTranslate("BookOrbit", "Books: 0") : (client.catalogQuery ? qsTranslate("BookOrbit", "Found: ") + client.total + qsTranslate("BookOrbit", " · showing ") : qsTranslate("BookOrbit", "Books ")) + (client.page*client.pageSize+1) + "–" + Math.min((client.page+1)*client.pageSize, client.total) + (client.catalogQuery ? "" : qsTranslate("BookOrbit", " of ") + client.total); Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; font.pixelSize: 14 * window.u }
-            Action { objectName: "nextPage"; text: "›"; Layout.preferredWidth: 100 * window.u; Accessible.name: qsTranslate("BookOrbit", "Next page"); enabled: !client.busy && client.authenticated && ((client.page+1)*client.pageSize < client.total || activeCatalog.contentY < Math.max(0, activeCatalog.contentHeight-activeCatalog.height)-1); onClicked: window.pageContent(1) }
+            ReaderButton { unit: window.u; objectName: "previousPage"; text: "‹"; Layout.preferredWidth: 100 * window.u; Accessible.name: qsTranslate("BookOrbit", "Previous page"); enabled: !client.busy && client.authenticated && (client.page > 0 || !!activeCatalog && activeCatalog.contentY > 1); onClicked: window.pageContent(-1) }
+            Text {
+                objectName: "catalogRange"
+                readonly property int firstBook: client.page * client.pageSize + 1
+                readonly property int lastBook: Math.min((client.page + 1) * client.pageSize, client.total)
+                text: client.total === 0 ? qsTranslate("BookOrbit", "Books: 0")
+                    : client.catalogQuery ? qsTranslate("BookOrbit", "Found: %1 · showing %2–%3").arg(client.total).arg(firstBook).arg(lastBook)
+                    : qsTranslate("BookOrbit", "Books %1–%2 of %3").arg(firstBook).arg(lastBook).arg(client.total)
+                Layout.fillWidth: true; horizontalAlignment: Text.AlignHCenter; font.pixelSize: 14 * window.u
+            }
+            ReaderButton { unit: window.u; objectName: "nextPage"; text: "›"; Layout.preferredWidth: 100 * window.u; Accessible.name: qsTranslate("BookOrbit", "Next page"); enabled: !client.busy && client.authenticated && ((client.page+1)*client.pageSize < client.total || !!activeCatalog && activeCatalog.contentY < Math.max(0, activeCatalog.contentHeight-activeCatalog.height)-1); onClicked: window.pageContent(1) }
         }
-        Action { visible: client.downloading; text: qsTranslate("BookOrbit", "Cancel download"); enabled: client.downloadCancellable; Layout.fillWidth: true; onClicked: client.cancelDownload() }
-        Action { objectName: "cancelVerificationButton"; visible: client.verifyingLibrary; text: qsTranslate("BookOrbit", "Cancel verification"); Layout.fillWidth: true; onClicked: client.cancelLibraryVerification() }
-        Action { objectName: "retryOperation"; visible: client.canRetry && window.messageVisible; text: qsTranslate("BookOrbit", "Retry"); Layout.fillWidth: true; onClicked: client.retry() }
+        ReaderButton { unit: window.u; visible: client.downloading; text: qsTranslate("BookOrbit", "Cancel download"); enabled: client.downloadCancellable; Layout.fillWidth: true; onClicked: client.cancelDownload() }
+        ReaderButton { unit: window.u; objectName: "cancelVerificationButton"; visible: client.verifyingLibrary; text: qsTranslate("BookOrbit", "Cancel verification"); Layout.fillWidth: true; onClicked: client.cancelLibraryVerification() }
+        ReaderButton { unit: window.u; objectName: "retryOperation"; visible: client.canRetry && window.messageVisible; text: qsTranslate("BookOrbit", "Retry"); Layout.fillWidth: true; onClicked: client.retry() }
     }
-    Dialog {
+    FormatDialog {
         id: formatDialog
-        objectName: "formatDialog"
-        anchors.centerIn: parent
-        width: parent.width - 40 * window.u
-        modal: true
-        closePolicy: Popup.CloseOnEscape
-        header: Text { text: qsTranslate("BookOrbit", "Choose a format"); padding: 16 * window.u; font.pixelSize: 22 * window.u; font.bold: true }
-        contentItem: ColumnLayout {
-            spacing: 12 * window.u
-            ListView {
-                Layout.fillWidth: true
-                Layout.preferredHeight: Math.min(contentHeight, window.height * 0.5)
-                clip: true; spacing: 6 * window.u
-                model: window.detailData.files || []
-                ScrollBar.vertical: ScrollBar { }
-                delegate: Action {
-                    required property var modelData
-                    objectName: "file-" + modelData.id
-                    width: ListView.view.width
-                    implicitHeight: Math.max(64 * window.u, contentItem.implicitHeight + 20 * window.u)
-                    text: modelData.format + (modelData.sizeLabel ? " · " + modelData.sizeLabel : "") + (modelData.filename ? "\n" + modelData.filename : "") + "\n" + ((modelData.format === "EPUB" || modelData.format === "FB2") ? qsTranslate("BookOrbit", "Reading and position sync") : modelData.readable ? qsTranslate("BookOrbit", "Reading without position sync") : qsTranslate("BookOrbit", "Download only")) + (!modelData.supported ? qsTranslate("BookOrbit", "\nExceeds the 100 MiB download limit") : "")
-                    Accessible.role: Accessible.RadioButton
-                    Accessible.name: text
-                    Accessible.checked: checked
-                    checked: window.pendingFileId === modelData.id
-                    enabled: !client.busy
-                    onClicked: window.pendingFileId = modelData.id
-                    contentItem: Text {
-                        text: (parent.checked ? "●  " : "○  ") + parent.text + (modelData.downloaded ? qsTranslate("BookOrbit", "\nOn device") : "")
-                        textFormat: Text.PlainText; font.pixelSize: 16 * window.u; wrapMode: Text.Wrap; verticalAlignment: Text.AlignVCenter
-                        color: parent.checked ? "white" : "black"
-                    }
-                }
-            }
-            RowLayout {
-                Layout.fillWidth: true
-                Action { objectName: "formatCancel"; text: qsTranslate("BookOrbit", "Cancel"); onClicked: formatDialog.close() }
-                Action {
-                    Layout.fillWidth: true; checked: true
-                    objectName: "formatConfirm"
-                    text: !window.formatDownload ? qsTranslate("BookOrbit", "Choose") : window.pendingFormat.downloaded ? qsTranslate("BookOrbit", "Open details") : qsTranslate("BookOrbit", "Download ") + (window.pendingFormat.format || "")
-                    enabled: !client.busy && window.pendingFileId > 0 && (!window.formatDownload || window.pendingFormat.downloaded || window.pendingFormat.supported)
-                    onClicked: { client.selectFile(window.pendingFileId); formatDialog.close(); if (window.formatDownload && !window.detailData.downloaded) client.downloadSelected() }
-                }
-            }
-        }
+        appWindow: window
     }
-    Dialog {
+    PositionDialog {
         id: progressDialog
-        objectName: "progressDialog"
-        property int choice: -1
-        readonly property int revision: client.conflictRevision
-        onRevisionChanged: choice = -1
-        onOpened: choice = -1
-        anchors.centerIn: parent
-        width: parent.width - 40 * window.u
-        height: parent.height - 40 * window.u
-        modal: true
-        header: RowLayout {
-            Text { text: qsTranslate("BookOrbit", "Choose reading position"); Layout.fillWidth: true; Layout.margins: 16 * window.u; font.pixelSize: 22 * window.u; font.bold: true }
-            Action { objectName: "conflictLoginButton"; text: qsTranslate("BookOrbit", "Sign in"); visible: window.loginRequired; Layout.rightMargin: 16 * window.u; enabled: !client.busy; onClicked: window.connectionForm(false) }
-        }
-        visible: client.progressConflict && !window.addingConnection
-        closePolicy: Popup.NoAutoClose
-        background: Rectangle { color: "white"; border.color: "black"; radius: 3 * window.u }
-        contentItem: ScrollView {
-            id: conflictScroll
-            clip: true; contentWidth: availableWidth
-            ColumnLayout {
-                width: conflictScroll.availableWidth
-                spacing: 14 * window.u
-                Text { text: client.conflictDescription; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 22 * window.u; font.bold: true }
-                Text { text: qsTranslate("BookOrbit", "The reader and BookOrbit have different saved positions. Where would you like to continue?"); Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 18 * window.u }
-                Text { text: qsTranslate("BookOrbit", "Chapter and excerpt are from the book on this device."); Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * window.u; color: "#444444" }
-                Repeater {
-                    model: client.conflictPositions
-                    RadioButton {
-                        required property var modelData
-                        required property int index
-                        objectName: modelData.local ? "conflictLocal" : "conflictRemote"
-                        Layout.fillWidth: true
-                        implicitHeight: positionContent.implicitHeight + 24 * window.u
-                        checked: progressDialog.choice === index
-                        enabled: !client.busy && modelData.canUse
-                        onClicked: progressDialog.choice = index
-                        Accessible.name: modelData.source + ", " + (modelData.chapter || "") + ", " + modelData.percentage
-                        indicator: Rectangle {
-                            x: 10 * window.u; y: 16 * window.u
-                            width: 22 * window.u; height: width; radius: width / 2
-                            color: "white"; border.color: "black"
-                            Rectangle { anchors.centerIn: parent; width: 12 * window.u; height: width; radius: width / 2; color: "black"; visible: progressDialog.choice === index }
-                        }
-                        background: Rectangle { color: parent.checked ? "#eeeeee" : "white"; border.color: "black"; border.width: parent.checked ? 3 : 1; radius: 3 * window.u }
-                        contentItem: ColumnLayout {
-                            id: positionContent
-                            spacing: 6 * window.u
-                            Text { text: modelData.source; Layout.fillWidth: true; Layout.leftMargin: 40 * window.u; Layout.rightMargin: 10 * window.u; font.pixelSize: 20 * window.u; font.bold: true }
-                            Text { text: modelData.chapter || ""; textFormat: Text.PlainText; visible: text.length > 0; Layout.fillWidth: true; Layout.leftMargin: 40 * window.u; Layout.rightMargin: 10 * window.u; wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight; font.pixelSize: 18 * window.u }
-                            Text { text: modelData.excerpt ? "«" + modelData.excerpt + "»" : modelData.chapter ? "" : qsTranslate("BookOrbit", "Chapter and excerpt unavailable"); textFormat: Text.PlainText; visible: text.length > 0; Layout.fillWidth: true; Layout.leftMargin: 40 * window.u; Layout.rightMargin: 10 * window.u; wrapMode: Text.Wrap; maximumLineCount: 3; elide: Text.ElideRight; font.pixelSize: 17 * window.u }
-                            Text { text: modelData.percentage; Layout.fillWidth: true; Layout.leftMargin: 40 * window.u; Layout.rightMargin: 10 * window.u; wrapMode: Text.Wrap; font.pixelSize: 15 * window.u; color: "#444444" }
-                            Text { text: modelData.notice || ""; visible: text.length > 0; Layout.fillWidth: true; Layout.leftMargin: 40 * window.u; Layout.rightMargin: 10 * window.u; wrapMode: Text.Wrap; font.pixelSize: 15 * window.u }
-                        }
-                    }
-                }
-                Text { text: progressDialog.choice === 0 ? qsTranslate("BookOrbit", "The reader position will replace the position in BookOrbit.") : progressDialog.choice === 1 ? qsTranslate("BookOrbit", "The BookOrbit position will replace the reader position. All books in the built-in reader must be closed.") : qsTranslate("BookOrbit", "Both positions are saved. Choose one or decide later."); Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u }
-                Text { text: client.status; textFormat: Text.PlainText; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * window.u }
-            }
-        }
-        footer: ColumnLayout {
-            spacing: 10 * window.u
-            Action { objectName: "applyConflict"; text: client.busy ? qsTranslate("BookOrbit", "Checking positions…") : progressDialog.choice === 0 ? qsTranslate("BookOrbit", "Use reader position") : progressDialog.choice === 1 ? qsTranslate("BookOrbit", "Use BookOrbit position") : qsTranslate("BookOrbit", "Choose a position"); Layout.fillWidth: true; checked: true; enabled: !client.busy && client.authenticated && progressDialog.choice >= 0; onClicked: client.resolveProgress(progressDialog.choice === 0) }
-            Action { objectName: "deferConflict"; text: qsTranslate("BookOrbit", "Decide later"); Layout.fillWidth: true; enabled: !client.busy; onClicked: client.dismissConflict() }
-        }
-    }
-    Connections {
-        target: settingsScroll.contentItem
-        function onMovementStarted() {
-            if (window.settings && Qt.inputMethod.visible) {
-                Qt.inputMethod.hide()
-                settingsScroll.forceActiveFocus()
-            }
-        }
-    }
-    Connections {
-        target: Qt.inputMethod
-        function onVisibleChanged() { Qt.callLater(window.revealField, window.activeFocusItem) }
-        function onKeyboardRectangleChanged() { Qt.callLater(window.revealField, window.activeFocusItem) }
+        appWindow: window
     }
     Connections {
         target: client
@@ -1417,23 +658,19 @@ ApplicationWindow {
             window.restoreBrowseView(null)
         }
         function onSyncSummaryChanged() {
-            window.refreshSyncBook()
-            if (window.syncBookKey && !window.selectedSyncBook.key) window.syncBookKey = ""
+            if (window.route === "syncDetail") window.refreshSyncBook()
         }
         function onSyncBatchChanged() {
-            if (client.syncBatch.running && !window.settings && !client.detailVisible) window.syncView = true
+            if (client.syncBatch.running && !window.settings && !client.detailVisible && !window.syncView) window.openSync()
         }
         function onCompleted(operation, success) {
-            if (operation === "sync" && window.syncData.total > 0 && !window.settings) {
-                window.syncView = true
-                window.syncBookKey = ""
+            if (operation === "sync" && !window.settings && client.syncSummary.total > 0) {
+                window.openSync()
             }
             if (success && operation === "catalog" && client.authenticated && window.addingConnection) {
-                window.addingConnection = false
-                window.settings = false
-                window.syncView = false
+                window.section = "browse"
                 window.syncBookKey = ""
-                search.text = client.catalogQuery
+                searchBar.query = client.catalogQuery
             }
         }
     }

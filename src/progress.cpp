@@ -16,6 +16,7 @@
 #include <functional>
 #include <QElapsedTimer>
 #include <QTimer>
+#include <QScopeGuard>
 #include <memory>
 
 namespace {
@@ -67,6 +68,31 @@ qint64 textSize(const QDomNode &node) {
     if (node.isText() || node.isCDATASection()) return node.nodeValue().size();
     qint64 n=0; for (auto child=node.firstChild(); !child.isNull(); child=child.nextSibling()) n+=textSize(child);
     return n;
+}
+// Match QDomElement::text().mid(offset, 160).simplified() without allocating
+// the text of the whole chapter. Both offsets and lengths are UTF-16 units.
+QString excerpt(const QDomElement &root, qint64 offset) {
+    QString result;
+    constexpr int limit = 160;
+    result.reserve(limit);
+    auto visit = [&](auto &self, const QDomNode &node) -> void {
+        if (node.isText() || node.isCDATASection()) {
+            const auto text = node.nodeValue();
+            if (offset >= text.size()) {
+                offset -= text.size();
+                return;
+            }
+            result += QStringView(text).mid(offset, limit - result.size());
+            offset = 0;
+        } else if (node.isElement()) {
+            for (auto child = node.firstChild(); !child.isNull() && result.size() < limit; child = child.nextSibling()) {
+                if (fileTaskCancelled()) return;
+                self(self, child);
+            }
+        }
+    };
+    visit(visit, root);
+    return result.simplified();
 }
 // ponytail: simple steps and ID assertions only; extended assertions need a tested resolver.
 bool resolve(QDomElement root, const QString &path, QDomNode &target, qint64 &before, int &offset) {
@@ -192,7 +218,8 @@ QString locationKey(QString point) {
 }
 
 namespace {
-constexpr qint64 epubCacheBytes=16*1024*1024,epubLifetime=120000;
+constexpr qint64 epubCacheBytes=16*1024*1024;
+constexpr int cacheLifetime=120000;
 constexpr int epubCacheNodes=100000;
 #ifdef BOOKORBIT_TEST_HTTP
 thread_local ProgressWork progressCounters;
@@ -293,7 +320,7 @@ struct EpubCache {
     void trim() {
         timer.stop();
         if (!book) return;
-        if (clock.elapsed()-book->used>=epubLifetime) { reset(); return; }
+        if (clock.elapsed()-book->used>=cacheLifetime) { reset(); return; }
         if (book->cost()>epubCacheBytes || book->nodes()>epubCacheNodes) {
             reset();
 #ifdef BOOKORBIT_TEST_HTTP
@@ -301,7 +328,7 @@ struct EpubCache {
 #endif
             return;
         }
-        timer.start(int(qMax(qint64(1),epubLifetime-(clock.elapsed()-book->used))));
+        timer.start(int(qMax(qint64(1),cacheLifetime-(clock.elapsed()-book->used))));
     }
     std::shared_ptr<EpubIndex> get(const QString &path) {
         trim(); const auto name=QFileInfo(path).absoluteFilePath(); const auto stamp=fileStamp(path);
@@ -322,19 +349,68 @@ struct EpubCache {
         book->used=clock.elapsed(); return book;
     }
 };
-thread_local EpubCache epubCache;
 void reserveEpubWork(EpubIndex *index) { index->chapters.clear(); }
+struct Fb2Cache {
+    QString path;
+    Fb2Snapshot index;
+    QTimer timer;
+    Fb2Cache() {
+        timer.setSingleShot(true);
+        QObject::connect(&timer,&QTimer::timeout,[this] { reset(); });
+    }
+    void reset() { timer.stop(); index.reset(); path.clear(); }
+};
+
+// Only this non-owning pointer is thread-local. In particular, no QObject
+// destructor needs a still-running event dispatcher at thread exit.
+thread_local ProgressCaches *activeCaches = nullptr;
 }
-void clearFb2Cache();
-void clearEpubCache() { epubCache.reset(); epubCache.timer.stop(); clearFb2Cache(); }
+
+struct ProgressCaches {
+    EpubCache epub;
+    Fb2Cache fb2;
+};
+
+ProgressCacheScope::ProgressCacheScope() {
+    if (activeCaches) return; // Nested operations share their caller's cache.
+    caches = std::make_unique<ProgressCaches>();
+    activeCaches = caches.get();
+}
+
+ProgressCacheScope::~ProgressCacheScope() {
+    if (!caches) return;
+    Q_ASSERT(activeCaches == caches.get());
+    clearProgressCaches();
+    activeCaches = nullptr;
+}
+
+void clearProgressCaches() {
+    if (!activeCaches) return;
+    activeCaches->epub.timer.stop();
+    activeCaches->epub.reset();
+    activeCaches->fb2.reset();
+}
+
 #ifdef BOOKORBIT_TEST_HTTP
+std::pair<QTimer *, QTimer *> progressCacheTimers() {
+    if (!activeCaches) return {};
+    return {&activeCaches->epub.timer, &activeCaches->fb2.timer};
+}
 ProgressWork progressWork() {
     auto result=progressCounters;
-    if (const auto &book=epubCache.book) { result.cachedBooks=1; result.cachedBytes=book->cost(); result.cachedNodes=book->nodes(); }
+    if (activeCaches && activeCaches->epub.book) {
+        const auto &book=activeCaches->epub.book;
+        result.cachedBooks=1; result.cachedBytes=book->cost(); result.cachedNodes=book->nodes();
+    }
     return result;
 }
-void resetProgressWork() { clearEpubCache(); progressCounters={}; }
-void expireEpubCache() { if (epubCache.book) epubCache.book->used=epubCache.clock.elapsed()-epubLifetime; epubCache.trim(); }
+void resetProgressWork() { clearProgressCaches(); progressCounters={}; }
+void expireEpubCache() {
+    if (!activeCaches) return;
+    auto &cache=activeCaches->epub;
+    if (cache.book) cache.book->used=cache.clock.elapsed()-cacheLifetime;
+    cache.trim();
+}
 #endif
 
 QString nativeCfi(const QString &position) {
@@ -362,9 +438,11 @@ bool epubPosition(const QString &path, const QString &cfi, double *percentage, Q
             (!range[2].startsWith('/') && !range[2].startsWith(':'))) return false;
         start+=range[1]; end=parts[1]+range[2];
     }
+    ProgressCacheScope scope;
+    auto &epubCache=activeCaches->epub;
     const auto index=epubCache.get(path);
     if (!index) return false;
-    struct Trim { ~Trim() { epubCache.trim(); } } trim;
+    const auto trim=qScopeGuard([&] { epubCache.trim(); });
     const auto root=index->package.document.documentElement();
     QDomNode ref; qint64 unused=0; int offset=0;
     if (!resolve(root,parts[0],ref,unused,offset) || tag(ref.toElement())!="itemref" || ref.parentNode()!=index->package.spine) return false;
@@ -383,7 +461,7 @@ bool epubPosition(const QString &path, const QString &cfi, double *percentage, Q
     }
     if (context || resolved) {
         QString heading; precedingHeading(content.documentElement(),target,heading);
-        resolvedContext={{"chapter",heading},{"excerpt",content.documentElement().text().mid(before,160).simplified()}};
+        resolvedContext={{"chapter",heading},{"excerpt",excerpt(content.documentElement(), before)}};
     }
     target.clear(); content.clear();
     if (percentage) {
@@ -407,9 +485,11 @@ bool positionEstimate(const QString &path,const PositionInfo &resolved,double *p
         if (resolved.total<=0 || resolved.offset<0 || resolved.offset>resolved.total) return false;
         *percentage=100.0*double(resolved.offset)/double(resolved.total); return true;
     }
+    ProgressCacheScope scope;
+    auto &epubCache=activeCaches->epub;
     const auto index=epubCache.get(path);
     if (!index || index->stamp!=resolved.file) return false;
-    struct Trim { ~Trim() { epubCache.trim(); } } trim;
+    const auto trim=qScopeGuard([&] { epubCache.trim(); });
     if (resolved.chapter<0 || resolved.chapter>=index->spine.size() || resolved.offset<0 || !index->estimate()) return false;
     const auto resource=index->package.resources.value(index->spine[resolved.chapter].attribute("idref"));
     if (resolved.offset>index->lengths.value(resource).text || fileTaskCancelled() || fileStamp(path)!=index->stamp) return false;
@@ -454,7 +534,14 @@ bool validEpub(const QString &path) {
     return true;
 }
 namespace {
-struct FbParagraph { QDomElement node; int section, page; qint64 offset; qint64 length=0, start=0; };
+struct FbParagraph {
+    QDomElement node;
+    int section, page;
+    qint64 offset, length = 0, start = 0;
+    // Text offset inside the converted section. Unlike native page offsets,
+    // this includes XML whitespace and excludes virtual paragraph delimiters.
+    qint64 sectionOffset = 0;
+};
 struct FbBook { QList<QDomDocument> sections; QList<FbParagraph> paragraphs; qint64 total=0; };
 
 // shortcut: PB634 prose only; body images, tables and poetry need native-model calibration.
@@ -570,33 +657,31 @@ struct Fb2Index {
 };
 namespace {
 constexpr int fb2ConverterVersion=1;
-struct Fb2Cache {
-    QString path;
-    Fb2Snapshot index;
-    QTimer timer;
-    Fb2Cache() {
-        timer.setSingleShot(true);
-        QObject::connect(&timer,&QTimer::timeout,[this] { index.reset(); path.clear(); });
-    }
-};
-thread_local Fb2Cache fb2Cache;
 }
-void clearFb2Cache() { fb2Cache.index.reset(); fb2Cache.path.clear(); fb2Cache.timer.stop(); }
 Fb2Snapshot fb2Index(const QString &path) {
     if (!path.endsWith(".fb2",Qt::CaseInsensitive) || fileTaskCancelled()) return {};
     const auto stamp=fileStamp(path); const auto key=QFileInfo(path).absoluteFilePath();
     if (!stamp.valid) return {};
+    ProgressCacheScope scope;
+    auto &fb2Cache=activeCaches->fb2;
     if (fb2Cache.path==key && fb2Cache.index && fb2Cache.index->stamp==stamp && fb2Cache.index->version==fb2ConverterVersion) {
-        fb2Cache.timer.start(120000); return fb2Cache.index;
+        fb2Cache.timer.start(cacheLifetime); return fb2Cache.index;
     }
-    fb2Cache.index.reset(); fb2Cache.path.clear(); fb2Cache.timer.stop();
+    fb2Cache.reset();
     auto index=std::make_shared<Fb2Index>(); index->stamp=stamp; index->version=fb2ConverterVersion;
 #ifdef BOOKORBIT_TEST_HTTP
     ++progressCounters.fb2Parses;
 #endif
     if (!loadFb(path,index->book) || fileTaskCancelled() || fileStamp(path)!=stamp) return {};
     // Count converted DOM storage; the source DOM is already gone.
+    qsizetype nextParagraph = 0;
+    qint64 sectionText = 0;
     std::function<void(QDomNode)> charge=[&](QDomNode node) {
+        if (fileTaskCancelled()) return;
+        auto &paragraphs = index->book.paragraphs;
+        if (nextParagraph < paragraphs.size() && node == paragraphs.at(nextParagraph).node)
+            paragraphs[nextParagraph++].sectionOffset = sectionText;
+        if (node.isText() || node.isCDATASection()) sectionText += node.nodeValue().size();
         index->cost+=256+(node.nodeName().size()+node.nodeValue().size())*2;
         const auto attributes=node.attributes();
         for (int i=0;i<attributes.size();++i) {
@@ -605,9 +690,16 @@ Fb2Snapshot fb2Index(const QString &path) {
         }
         for (auto child=node.firstChild();!child.isNull();child=child.nextSibling()) charge(child);
     };
-    for (const auto &doc:index->book.sections) charge(doc);
+    for (const auto &doc : std::as_const(index->book.sections)) {
+        sectionText = 0;
+        charge(doc);
+    }
+    if (fileTaskCancelled() || nextParagraph != index->book.paragraphs.size()) return {};
     index->cost+=index->book.paragraphs.size()*sizeof(FbParagraph);
-    if (index->cost<=8*1024*1024) { fb2Cache.path=key; fb2Cache.index=index; fb2Cache.timer.start(120000); }
+#ifdef BOOKORBIT_TEST_HTTP
+    progressCounters.fb2IndexBytes=index->cost;
+#endif
+    if (index->cost<=8*1024*1024) { fb2Cache.path=key; fb2Cache.index=index; fb2Cache.timer.start(cacheLifetime); }
     return index;
 }
 namespace {
@@ -617,14 +709,6 @@ bool currentFb(const QString &path,const Fb2Snapshot &index) {
 
 bool within(QDomNode node,const QDomNode &ancestor) {
     while (!node.isNull()) { if (node==ancestor) return true; node=node.parentNode(); } return false;
-}
-qint64 fbBefore(QDomNode node) {
-    qint64 result=0;
-    while (!node.parentNode().isNull()) {
-        for (auto prev=node.previousSibling();!prev.isNull();prev=prev.previousSibling()) result+=textSize(prev);
-        node=node.parentNode();
-    }
-    return result;
 }
 QString fbPath(QDomNode node) {
     QString path;
@@ -666,10 +750,27 @@ bool fbResolve(const FbBook &book,int section,const QString &path,FbLocation &lo
     if (section<0 || section>=book.sections.size()) return false;
     QDomNode target; qint64 before=0; int unused=0;
     if (!resolve(book.sections[section].documentElement(),path,target,before,unused)) return false;
-    for (int i=0;i<book.paragraphs.size();++i) {
-        const auto &p=book.paragraphs[i]; if (p.section!=section) continue;
+#ifdef BOOKORBIT_TEST_HTTP
+    QElapsedTimer search;
+    search.start();
+#endif
+    // Ends are monotonic within each section. Empty lines can share an offset
+    // with either neighbour, so disambiguate by actual DOM ancestry.
+    const auto first = std::lower_bound(book.paragraphs.cbegin(), book.paragraphs.cend(), before,
+        [section](const FbParagraph &p, qint64 position) {
+            return p.section < section || (p.section == section && p.sectionOffset + p.length < position);
+        });
+    for (int i = int(first - book.paragraphs.cbegin()); i < book.paragraphs.size(); ++i) {
+#ifdef BOOKORBIT_TEST_HTTP
+        ++progressCounters.fb2ParagraphVisits;
+#endif
+        const auto &p = book.paragraphs[i];
+        if (p.section != section || fileTaskCancelled()) break;
         if (within(target,p.node)) {
-            const auto offset=before-fbBefore(p.node);
+#ifdef BOOKORBIT_TEST_HTTP
+            progressCounters.fb2SearchNanos+=search.nsecsElapsed();
+#endif
+            const auto offset=before-p.sectionOffset;
             if (offset<0 || offset>p.length) return false;
             location={i,offset}; return true;
         }

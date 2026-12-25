@@ -1,1 +1,33 @@
-<RCC><qresource prefix="/"><file>Main.qml</file><file>icons/bookorbit.png</file><file>icons/settings.svg</file><file>icons/exit.svg</file><file>icons/download.svg</file><file>icons/sync.svg</file><file>icons/list.svg</file><file>icons/grid.svg</file><file alias="books-lan-ca.pem">../resources/books-lan-ca.pem</file><file alias="translations/bookorbit_ru.qm">../translations/bookorbit_ru.qm</file><file alias="translations/bookorbit_en.qm">../translations/bookorbit_en.qm</file></qresource></RCC>
+<RCC>
+  <qresource prefix="/">
+    <file>Main.qml</file>
+    <file>BookCover.qml</file>
+    <file>ReaderButton.qml</file>
+    <file>ReaderChoice.qml</file>
+    <file>ReaderField.qml</file>
+    <file>FolderPage.qml</file>
+    <file>ConnectionForm.qml</file>
+    <file>SettingsPage.qml</file>
+    <file>CatalogSearch.qml</file>
+    <file>SyncFilters.qml</file>
+    <file>SyncList.qml</file>
+    <file>SyncDetails.qml</file>
+    <file>CollectionList.qml</file>
+    <file>CatalogList.qml</file>
+    <file>CatalogGrid.qml</file>
+    <file>BookDetails.qml</file>
+    <file>FormatDialog.qml</file>
+    <file>PositionDialog.qml</file>
+    <file alias="icons/bookorbit.png">icons/splash.png</file>
+    <file>icons/launcher.png</file>
+    <file>icons/settings.svg</file>
+    <file>icons/exit.svg</file>
+    <file>icons/download.svg</file>
+    <file>icons/sync.svg</file>
+    <file>icons/list.svg</file>
+    <file>icons/grid.svg</file>
+    <file alias="books-lan-ca.pem">../resources/books-lan-ca.pem</file>
+    <file alias="translations/bookorbit_ru.qm">../translations/bookorbit_ru.qm</file>
+    <file alias="translations/bookorbit_en.qm">../translations/bookorbit_en.qm</file>
+  </qresource>
+</RCC>

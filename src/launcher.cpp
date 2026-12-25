@@ -1,34 +1,75 @@
 #include "launcher.h"
+#include "file_commit.h"
 #include <QDir>
 #include <QBuffer>
 #include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSaveFile>
 
+namespace {
+constexpr qint64 maxViewBytes = 1024 * 1024;
+
+QByteArray readView(const QString &path, const FileStamp &stamp) {
+    QFile file(path);
+    if (!stamp.valid || stamp.bytes > maxViewBytes || !file.open(QIODevice::ReadOnly) ||
+        fileStamp(file.handle()) != stamp) return {};
+    const auto bytes = file.read(maxViewBytes + 1);
+    if (bytes.size() != stamp.bytes || file.error() != QFileDevice::NoError ||
+        fileStamp(file.handle()) != stamp || fileStamp(path) != stamp) return {};
+    return bytes;
+}
+
+bool validView(const QJsonObject &root) {
+    const auto apps = root.value("applications");
+    const auto entry = apps.toObject().value("U_bookorbit");
+    if (!apps.isObject() || (!entry.isUndefined() && !entry.isObject())) return false;
+    for (const auto &group : root.value("view").toObject().value("groups").toArray())
+        if (group.toObject().value("apps").isArray()) return true;
+    return false;
+}
+
+QString ensureBackup(const QString &path, const QByteArray &original) {
+    const auto stamp = fileStamp(path);
+    if (stamp.valid) {
+        // An earlier installation may already have replaced the backup but
+        // failed to sync its directory. Never replace that first working copy.
+        if (!validView(QJsonDocument::fromJson(readView(path, stamp)).object()))
+            return "Invalid desktop configuration backup";
+        QString error;
+        if (!confirmFile(path, &error)) return "Cannot confirm desktop backup: " + error;
+        if (fileStamp(path) != stamp) return "Desktop backup changed";
+        return {};
+    }
+    if (QFileInfo::exists(path) || QFileInfo(path).isSymLink()) return "Unsafe desktop configuration backup";
+    const auto saved = saveDurable(path, original, &stamp);
+    if (saved.state != FileCommitState::Complete) return "Cannot back up desktop configuration: " + saved.detail;
+    if (readView(path, fileStamp(path)) != original) return "Desktop backup changed";
+    return {};
+}
+}
+
 QString installLauncher(const QString &storageRoot) {
     const QString configPath = storageRoot + "/system/config/desktop/view.json";
-    QFile config(configPath);
-    if (!config.open(QIODevice::ReadOnly) || config.size() > 1024 * 1024)
-        return "Cannot read desktop configuration";
-    const QByteArray original = config.readAll();
-    if (config.error() != QFile::NoError) return config.errorString();
-    config.close();
-    const auto document = QJsonDocument::fromJson(original);
-    if (!document.isObject() || !document.object().value("applications").isObject())
-        return "Invalid desktop configuration";
-    auto root = document.object();
+    const auto stamp = fileStamp(configPath);
+    const auto original = readView(configPath, stamp);
+    if (original.isEmpty()) return "Cannot read desktop configuration";
+    auto root = QJsonDocument::fromJson(original).object();
+    if (!validView(root)) return "Invalid desktop configuration";
     auto applications = root.value("applications").toObject();
     const auto previous = applications.value("U_bookorbit");
-    if (!previous.isUndefined() && !previous.isObject()) return "Invalid BookOrbit desktop entry";
     auto entry = previous.toObject();
     // NewTask uses this path literally, unlike the desktop icon loader.
     entry["path"] = storageRoot + "/applications/bookorbit.app";
     entry["title"] = "BookOrbit";
-    entry["icon"] = QJsonObject{{"path", "applications/bookorbit/icons/bookorbit.bmp"}};
-    entry["focused_icon"] = QJsonObject{{"path", "applications/bookorbit/icons/bookorbit_f.bmp"}};
+    for (const auto &key : {QStringLiteral("icon"), QStringLiteral("focused_icon")}) {
+        auto icon = entry.value(key).toObject();
+        icon["path"] = key == "icon" ? "applications/bookorbit/icons/bookorbit.bmp" : "applications/bookorbit/icons/bookorbit_f.bmp";
+        entry[key] = icon;
+    }
     auto view = root.value("view").toObject();
     auto groups = view.value("groups").toArray();
     int destination = -1;
@@ -50,8 +91,13 @@ QString installLauncher(const QString &storageRoot) {
         root["view"] = view;
     }
 
+    const bool replacing = previous != entry || !listed;
+    if (replacing) {
+        const auto error = ensureBackup(configPath + ".bookorbit-backup", original);
+        if (!error.isEmpty()) return error;
+    }
     const QString iconDir = storageRoot + "/applications/bookorbit/icons";
-    QImage icon(":/icons/bookorbit.png");
+    QImage icon(":/icons/launcher.png");
     if (icon.isNull()) return "Cannot read launcher icon resource";
     icon = icon.scaled(120, 120, Qt::KeepAspectRatio, Qt::SmoothTransformation)
                .convertToFormat(QImage::Format_Grayscale8).convertToFormat(QImage::Format_Indexed8);
@@ -68,16 +114,19 @@ QString installLauncher(const QString &storageRoot) {
         if (!output.open(QIODevice::WriteOnly) || output.write(bytes) != bytes.size() || !output.commit())
             return output.errorString();
     }
-    if (previous == entry && listed) return {};
-    // Keep the first configuration for manual rollback, including other apps and groups.
-    const QString backup = configPath + ".bookorbit-backup";
-    if (!QFile::exists(backup) && !QFile::copy(configPath, backup))
-        return "Cannot back up desktop configuration";
+    if (!replacing) {
+        // Retry an unconfirmed replacement without changing the visible file or backup.
+        QString error;
+        if (!confirmFile(configPath, &error)) return "Cannot confirm desktop configuration: " + error;
+        return readView(configPath, stamp) == original ? QString{} : QStringLiteral("Desktop configuration changed");
+    }
     applications["U_bookorbit"] = entry;
     root["applications"] = applications;
-    const QByteArray updated = QJsonDocument(root).toJson();
-    QSaveFile output(configPath);
-    if (!output.open(QIODevice::WriteOnly) || output.write(updated) != updated.size() || !output.commit())
-        return output.errorString();
+    const auto updated = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    if (updated.size() > maxViewBytes) return "Desktop configuration too large";
+    if (readView(configPath, stamp) != original) return "Desktop configuration changed";
+    const auto saved = saveDurable(configPath, updated, &stamp);
+    if (saved.state != FileCommitState::Complete) return "Cannot save desktop configuration: " + saved.detail;
+    if (readView(configPath, fileStamp(configPath)) != updated) return "Desktop configuration changed";
     return {};
 }

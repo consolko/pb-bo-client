@@ -83,6 +83,7 @@ int main(int argc,char **argv) {
     const auto screen=setupDevice();
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
     QGuiApplication app(argc,argv);
+    ProgressCacheScope progressCaches;
     QTranslator russian;
     require(russian.load(":/translations/bookorbit_ru.qm"), "Russian translation catalog loaded");
     app.installTranslator(&russian);
@@ -201,8 +202,8 @@ int main(int argc,char **argv) {
         require(readerFileState(path)==ReaderFileState::Closed,"restoration does not open the reader");
         require(c.syncBooks().first().toMap()["state"]=="synced","restoration persists synchronized state");
         mode("features");
-        const auto prepared=prepareReaderPosition(path,"epubcfi(/6/2!/4/2/4/1:8)"); UiMessage error;
-        require(saveReaderPosition(path,position,prepared,readerProfile(),&error),"prepare a distinct exact native FB2 position");
+        const auto prepared=prepareReaderPosition(path,"epubcfi(/6/2!/4/2/4/1:8)");
+        require(saveReaderPosition(path,position,prepared,readerProfile()).isEmpty(),"prepare a distinct exact native FB2 position");
         bool reset=false; ClientWorkerCheck::executor(c).submit(&c,[](const FileCancellation &) { resetProgressWork(); return true; },[&](bool,bool) { reset=true; });
         require(waitUntil([&] { return reset; }),"reset native worker parse counter");
         require(wait(c,[&] { c.syncFile(202); }),"native FB2 position uploads through BookOrbit HTTP contract");
@@ -262,12 +263,14 @@ int main(int argc,char **argv) {
         "read native recents using current profile and verified schema");
     QString before;
     require(readerPosition(path,&before),"read saved stock-reader position, including a fresh-book placeholder");
-    UiMessage error;
+    QString unchanged;
+    require(saveReaderPosition(path,before,{},readerProfile()) == uiMessage("the_position_does_not_match_this_book") &&
+            readerPosition(path,&unchanged) && unchanged == before,"reject an unprepared coordinate without changing the native position");
     const auto prepared=prepareReaderPosition(path,"epubcfi(/6/2!/4/122/1)");
-    const bool applied=saveReaderPosition(path,before,prepared,readerProfile(),&error);
-    if (!applied) std::fprintf(stderr,"Native preparation failed: %s; coordinate=%d estimate=%d framework=%d file=%d reader=%d\n",
+    const auto error=saveReaderPosition(path,before,prepared,readerProfile());
+    if (!error.isEmpty()) std::fprintf(stderr,"Native preparation failed: %s; coordinate=%d estimate=%d framework=%d file=%d reader=%d\n",
         qPrintable(error.code),prepared.coordinate,prepared.estimate,prepared.framework.valid,prepared.file.valid,int(readerFileState(path)));
-    require(applied,"prepare distinct native paragraph 060");
+    require(error.isEmpty(),"prepare distinct native paragraph 060");
     require(readerPosition(path,&before) && nativeCfi(before)=="epubcfi(/6/2!/4/122/1)","confirm distinct initial CFI");
     require(wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }),"real saved reader position uploaded to fixture");
     QFile fault(QString::fromLocal8Bit(argv[2]));

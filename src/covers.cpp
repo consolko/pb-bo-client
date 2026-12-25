@@ -13,8 +13,8 @@
 #include <QUrl>
 #include <algorithm>
 
-CoverCache::CoverCache(QNetworkAccessManager &network, FileExecutor &files, Request request)
-    : network(network), files(files), request(std::move(request)) {}
+CoverCache::CoverCache(FileExecutor &files, Get get)
+    : files(files), get(std::move(get)) {}
 
 void CoverCache::setScope(const QString &directory) {
     stop();
@@ -93,7 +93,7 @@ void CoverCache::fetchNext() {
     const auto [id,coverVersion] = queue.takeFirst();
     const int run = generation;
     const QString file = path(id);
-    auto reply = network.get(request("/api/v1/books/"+QString::number(id)+"/thumbnail"));
+    auto reply = get("/api/v1/books/"+QString::number(id)+"/thumbnail");
     active = reply;
     auto bytes = std::make_shared<QByteArray>();
     connect(reply, &QNetworkReply::readyRead, this, [reply, bytes] {
@@ -102,7 +102,6 @@ void CoverCache::fetchNext() {
     });
     QTimer::singleShot(15000, reply, [reply] { if (!reply->isFinished()) reply->abort(); });
     connect(reply, &QNetworkReply::finished, this, [this, reply, bytes, file, id, coverVersion, run] {
-        reply->deleteLater();
         if (run != generation) return;
         active.clear();
         bytes->append(reply->readAll());

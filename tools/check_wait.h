@@ -7,37 +7,49 @@
 
 struct ClientWorkerCheck {
     static FileExecutor &executor(Client &client) { return client.files; }
-    static bool recentsIdle(const Client &client) { return !client.registryLoading && !client.recentsScheduled && !client.recentsRequested; }
-    static void changeAccount(Client &client) { ++client.accountGeneration; }
-    static bool receiving(const Client &client) { return client.activeDownload && !client.activeDownload->isFinished(); }
-    static QPointer<QNetworkReply> sessionRestoreReply(const Client &client) { return client.sessionRestoreReply; }
+    static DownloadRegistry &registry(Client &client) { return client.registry; }
+    static bool recentsIdle(const Client &client) { return !client.registry.loading() && !client.recentsScheduled && !client.recentsRequested; }
+    static void changeAccount(Client &client) { client.registry.invalidateAccount(); }
+    static bool receiving(const Client &client) { return client.downloadJob && client.downloadJob->receiving(); }
+    static QPointer<QNetworkReply> sessionRestoreReply(const Client &client) { return client.session.refreshReply(); }
+    static QNetworkRequest sessionRequest(const Client &client, const QString &path) { return client.session.request(path); }
+    static QPointer<QNetworkReply> coverReply(const Client &client) { return client.covers.active; }
     static bool coverPending(const Client &client) { return bool(client.covers.task); }
     static bool coversIdle(const Client &client) { return client.covers.queue.isEmpty() && !client.covers.active && !client.covers.task; }
     static void stopCovers(Client &client) { client.covers.stop(); }
-    static FileCancellation task(const Client &client) { return client.fileTask; }
-    static bool cleanupRunning(const Client &client) { return client.cleanupState==Client::CleanupState::Running; }
-    static bool cleanupCancelled(const Client &client) { return client.cleanupState==Client::CleanupState::Cancelled; }
-    static quint64 cleanupId(const Client &client) { return client.cleanupGeneration; }
-    static QString scope(const Client &client) { return client.scopeDir; }
-    static void cancelCleanup(Client &client) { client.cancelCleanup(); }
-    static void cleanup(Client &client) { client.cleanupBooks(); }
+    static FileCancellation task(const Client &client) {
+        if (client.downloadJob) return client.downloadJob->task();
+        if (client.progressJob) return client.progressJob->task();
+        if (client.verificationJob) return client.verificationJob->task();
+        return client.fileTask;
+    }
+    static bool cleanupRunning(const Client &client) { return client.registry.cleanup().running(); }
+    static bool cleanupCancelled(const Client &client) { return client.registry.cleanup().cancelled(); }
+    static quint64 cleanupId(const Client &client) { return client.registry.cleanup().generation(); }
+    static QString scope(const Client &client) { return client.registry.scope(); }
+    static void cancelCleanup(Client &client) { client.registry.cleanup().cancel(); }
+    static void cleanup(Client &client) { client.registry.cleanup().run(); }
     static void invalidateSession(Client &client) { client.invalidateSession(); }
     static void reload(Client &client) { client.loadRecords(); }
-    static QJsonObject record(const Client &client,const QString &id) { return client.downloads.value(id).toObject(); }
-    static bool save(Client &client,const QString &id,const QJsonObject &record) { return client.saveRecord(id,record); }
-    static void store(Client &client,const QString &id,const QJsonObject &record) { client.storeRecord(id,record); }
-    static QStringList bookFiles(const Client &client,int bookId) { return client.filesByBook.value(bookId); }
+    static QJsonObject record(const Client &client,const QString &id) { return client.registry.record(id); }
+    static bool save(Client &client,const QString &id,const QJsonObject &record) { return client.registry.saveRecord(id,record); }
+    static void store(Client &client,const QString &id,const QJsonObject &record) { client.registry.storeRecord(id,record); }
+    static QStringList bookFiles(const Client &client,int bookId) { return client.registry.index().value(bookId); }
     static void publish(Client &client) { client.publishDataChanges(); }
     static void rebuild(Client &client) { client.invalidateLibrary(); client.invalidateSync(); }
     static void saveSyncMessage(Client &client,const QString &id,const UiMessage &message) {
-        client.syncingId=id; client.finish(message,false,"progress","error");
+        ProgressSyncJob::Result result;
+        result.message = message;
+        result.profile = readerProfile();
+        result.saveStatus(client.registry, id);
+        client.finishSync(id, ProgressSyncJob::Origin::User, std::move(result));
     }
     static void memoryMessages(Client &client,const UiMessage &message) {
-        client.message=message; client.detailMessage=message; client.sessionNotice=message;
+        client.message=message; client.catalog.notice=message; client.session.credentials_.sessionNotice=message;
         client.logError=message; client.feedbackContext="settings"; client.feedbackResult="error";
         client.feedbackHidden=false; client.retranslate();
     }
-    static bool maintenanceIdle(const Client &client) { return client.cleanupState!=Client::CleanupState::Running && !client.cleanupPending; }
+    static bool maintenanceIdle(const Client &client) { return !client.registry.cleanup().running() && !client.registry.cleanup().pending(); }
 };
 
 inline bool waitUntil(const std::function<bool()> &predicate,int timeout=10000) {

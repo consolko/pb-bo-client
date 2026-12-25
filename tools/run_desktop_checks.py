@@ -2,6 +2,7 @@
 import argparse
 import io
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -31,6 +32,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--native-layout", action="store_true", help="Legacy checks need writable /mnt/ext1 in an isolated container")
+    parser.add_argument("--stream-limit", action="store_true", help="Run the two 100 MiB download boundary transfers")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     if args.native_layout:
@@ -46,13 +48,18 @@ def main() -> int:
         fault = root / "fault.txt"
         fault.write_text("")
         prepare(root)
+        if binary.name == "audit_check":
+            shutil.copytree(Path(__file__).parent / "fixtures/download_records", root / "record-fixtures")
         environment = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software")
         with make_server("127.0.0.1", 0, fault) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             environment["BOOKORBIT_TEST_ENDPOINT"] = f"http://127.0.0.1:{server.server_port}"
             try:
-                return subprocess.run([str(binary), str(root), str(fault)], env=environment, timeout=240, check=False).returncode
+                command = [str(binary), str(root), str(fault)]
+                if args.stream_limit:
+                    command.append("--stream-limit")
+                return subprocess.run(command, env=environment, timeout=360 if args.stream_limit else 240, check=False).returncode
             finally:
                 server.shutdown()
                 thread.join(timeout=5)

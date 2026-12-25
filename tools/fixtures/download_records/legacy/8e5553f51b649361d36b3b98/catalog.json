@@ -1,0 +1,22 @@
+{
+  "items": [
+    {
+      "files": [
+        {
+          "format": "epub",
+          "id": 101,
+          "role": "content",
+          "sizeBytes": 995
+        }
+      ],
+      "id": 1,
+      "selectedFile": {
+        "format": "epub",
+        "id": 101,
+        "role": "content",
+        "sizeBytes": 995
+      },
+      "title": "Fixture"
+    }
+  ]
+}

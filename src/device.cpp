@@ -1,20 +1,17 @@
 #include "i18n.h"
 #include "device.h"
+#include "reader_database.h"
 #include "progress.h"
 #include <cmath>
 #include <QDesktopServices>
 #include <QUrl>
 #include <QFileInfo>
+#include <utility>
 #ifdef POCKETBOOK_DEVICE
 #include <QImage>
 #include <cstdlib>
 #include <cstring>
-#include <QSqlDatabase>
-#include <QSqlQuery>
-#include <QVariant>
 #include <QLibrary>
-#include <QFile>
-#include <QCryptographicHash>
 #include <QDateTime>
 #include <exception>
 #include <string>
@@ -22,7 +19,14 @@
 #include <inkview.h>
 #endif
 
-static bool readReaderPosition(const QString &path, QString *position, qint64 *bookId, bool *completed=nullptr);
+namespace {
+constexpr char readerDatabasePath[] = "/mnt/ext1/system/explorer-3/explorer-3.db";
+#ifdef POCKETBOOK_DEVICE
+constexpr char supportedFirmware[] = "U634.6.10.3425";
+constexpr char frameworkPath[] = "/ebrmain/lib/libframework2.so";
+constexpr char fb2WrapperPath[] = "/ebrmain/lib/libpbrdwrapper.so";
+#endif
+}
 
 QSize setupDevice() {
 #ifdef POCKETBOOK_DEVICE
@@ -118,25 +122,7 @@ void scanBook(const QString &path) {
 
 bool readerBookIndexed(const QString &path) {
 #ifdef POCKETBOOK_DEVICE
-    bool indexed = false;
-    // U634 schema 39. Short read-only connection also sees committed WAL data.
-    const QString connection = "bookorbit-native-index";
-    {
-        auto db = QSqlDatabase::addDatabase("QSQLITE", connection);
-        db.setDatabaseName("/mnt/ext1/system/explorer-3/explorer-3.db");
-        db.setConnectOptions("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=100");
-        if (db.open()) {
-            QSqlQuery query(db);
-            query.prepare("SELECT 1 FROM files JOIN folders ON folders.id=files.folder_id "
-                          "WHERE folders.name=? AND files.filename=? AND files.book_id>0 LIMIT 1");
-            const QFileInfo file(path);
-            query.addBindValue(file.absolutePath());
-            query.addBindValue(file.fileName());
-            indexed = query.exec() && query.next();
-        }
-    }
-    QSqlDatabase::removeDatabase(connection);
-    return indexed;
+    return ReaderDatabase(readerDatabasePath).indexed(path);
 #else
     Q_UNUSED(path)
     return true;
@@ -152,25 +138,18 @@ ReaderFileState readerFileState(const QString &path) {
     int tasks[128];
     const int count = GetTaskList(tasks, 128);
     if (count < 0 || count >= 128) return ReaderFileState::Unknown;
-    bool matched = false;
-    qint64 targetBook=0;
+    QStringList openBooks;
     for (int i = 0; i < count; ++i) {
         const taskinfo *info = GetTaskInfo(tasks[i]);
         if (!info) return ReaderFileState::Unknown;
         for (int j = 0; j < info->nsubtasks; ++j) {
             const char *book = info->subtasks[j].book;
-            if (book && target == book) matched = true;
-            else if (book && *book) {
-                // The native database can map multiple paths to the same book record.
-                QString ignored; qint64 openBookId=0;
-                if ((!targetBook && !readReaderPosition(path,&ignored,&targetBook)) ||
-                    !readReaderPosition(QString::fromUtf8(book),&ignored,&openBookId)) return ReaderFileState::Unknown;
-                if (targetBook>0 && targetBook==openBookId) matched=true;
-            }
+            if (book && *book) openBooks.append(QString::fromUtf8(book));
         }
     }
-    if (matched) return ReaderFileState::Open;
-    return found == 0 ? ReaderFileState::Closed : ReaderFileState::Unknown;
+    const auto profile = readerProfile();
+    const auto state = resolveReaderFileState(readerDatabasePath, profile, path, std::move(openBooks), found);
+    return readerProfile() == profile ? state : ReaderFileState::Unknown;
 #else
     Q_UNUSED(path)
     return ReaderFileState::Closed;
@@ -201,7 +180,7 @@ UiMessage updateDeviceError(QJsonObject *details) {
     const bool usb=IsUSBconnected(), charging=IsCharging();
     const int power=GetBatteryPower();
     if(details) *details={{"firmware",firmware},{"usb",usb},{"battery",power},{"charging",charging},{"connected",networkConnected()}};
-    if(firmware!="U634.6.10.3425") return uiMessage("updates_are_unavailable_for_this_firmware");
+    if(firmware!=supportedFirmware) return uiMessage("updates_are_unavailable_for_this_firmware");
     // Until mass-storage mode is independently identified, conservatively block any USB connection.
     if(usb) return uiMessage("disconnect_usb_before_installing_the_update");
     if(!charging && (power<30 || power>100)) return uiMessage("charge_the_battery_to_at_least_30_before_updating");
@@ -223,7 +202,7 @@ QString readerProfile() {
 
 std::function<ReaderRecents(const FileCancellation &)> readerRecentsTask(const QStringList &paths,const QString &profile) {
     return [paths,profile](const FileCancellation &cancel) {
-        return readReaderRecents("/mnt/ext1/system/explorer-3/explorer-3.db",paths,profile,cancel);
+        return readReaderRecents(readerDatabasePath,paths,profile,cancel);
     };
 }
 ReaderRecents readerRecents(const QStringList &paths) {
@@ -233,107 +212,96 @@ ReaderRecents readerRecents(const QStringList &paths) {
     return result;
 }
 
-static bool readReaderPosition(const QString &path, QString *position, qint64 *bookId, bool *completed) {
+bool readerPosition(const QString &path, QString *position, bool *completed) {
 #ifdef POCKETBOOK_DEVICE
-    const QString profileName = readerProfile();
-    bool ok = false;
-    const QString connection = "bookorbit-native-progress";
-    {
-        auto db = QSqlDatabase::addDatabase("QSQLITE", connection);
-        db.setDatabaseName("/mnt/ext1/system/explorer-3/explorer-3.db");
-        db.setConnectOptions("QSQLITE_OPEN_READONLY;QSQLITE_BUSY_TIMEOUT=100");
-        if (db.open()) {
-            QSqlQuery q(db);
-            q.prepare("SELECT s.position, f.book_id, s.completed FROM files f JOIN folders d ON d.id=f.folder_id "
-                      "JOIN profiles p ON (p.name=? OR (?='' AND p.name='default' AND (SELECT COUNT(*) FROM profiles)=1)) "
-                      "LEFT JOIN books_settings s ON s.bookid=f.book_id AND s.profileid=p.id "
-                      "WHERE d.name=? AND f.filename=? AND f.book_id>0");
-            // U634 returns NULL when profiles are disabled. Only the unambiguous default is safe.
-            q.addBindValue(profileName);
-            q.addBindValue(profileName);
-            q.addBindValue(QFileInfo(path).absolutePath());
-            q.addBindValue(QFileInfo(path).fileName());
-            if (q.exec() && q.next()) {
-                *position=q.value(0).toString();
-                if (bookId) *bookId=q.value(1).toLongLong();
-                if (completed) *completed=q.value(2).toInt()==1;
-                ok=!q.next();
-            }
-        }
-    }
-    QSqlDatabase::removeDatabase(connection);
-    return ok;
+    if (path.endsWith(".fb2", Qt::CaseInsensitive) && QByteArray(GetSoftwareVersion()) != supportedFirmware) return false;
+    const auto profile = readerProfile();
+    const auto saved = ReaderDatabase(readerDatabasePath).position(path, profile);
+    if (!saved || readerProfile() != profile) return false;
+    *position = saved->value;
+    if (completed) *completed = saved->completed;
+    return true;
 #else
-    Q_UNUSED(path) Q_UNUSED(position) Q_UNUSED(bookId) Q_UNUSED(completed)
+    Q_UNUSED(path) Q_UNUSED(position) Q_UNUSED(completed)
     return false;
 #endif
 }
 
-
-bool readerPosition(const QString &path, QString *position, bool *completed) {
 #ifdef POCKETBOOK_DEVICE
-    if (path.endsWith(".fb2",Qt::CaseInsensitive) && QByteArray(GetSoftwareVersion())!="U634.6.10.3425") return false;
-#endif
-    return readReaderPosition(path, position, nullptr, completed);
+namespace {
+bool allBooksClosed() {
+    int tasks[128];
+    const int count = GetTaskList(tasks, 128);
+    if (count < 0 || count >= 128) return false;
+    for (int i = 0; i < count; ++i) {
+        const auto *info = GetTaskInfo(tasks[i]);
+        if (!info) return false;
+        for (int j = 0; j < info->nsubtasks; ++j)
+            if (info->subtasks[j].book && *info->subtasks[j].book) return false;
+    }
+    return true;
 }
+}
+#endif
 
-bool saveReaderPosition(const QString &path, const QString &expectedPosition,
-                        const PreparedReaderPosition &prepared, const QString &profile, UiMessage *error) {
-    *error = uiMessage("native_position_saving_is_unavailable_for_this_firmware");
+UiMessage saveReaderPosition(const QString &path, const QString &expectedPosition,
+                             const PreparedReaderPosition &prepared, const QString &profile) {
 #ifdef POCKETBOOK_DEVICE
-    // Private native Cloud ABI, verified only in this exact U634 library. No SQL writes here.
-    if (QByteArray(GetSoftwareVersion()) != "U634.6.10.3425") return false;
-    if (!prepared.framework.valid || fileStamp(QFileInfo("/ebrmain/lib/libframework2.so").canonicalFilePath())!=prepared.framework ||
-        !prepared.file.valid || fileStamp(path)!=prepared.file) return false;
-    static QLibrary native("/ebrmain/lib/libframework2.so");
+    // Private Cloud ABI verified only on this firmware. The SQLite snapshots are read-only.
+    if (QByteArray(GetSoftwareVersion()) != supportedFirmware)
+        return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
+    if (!prepared.coordinate || prepared.native.isEmpty()) return uiMessage("the_position_does_not_match_this_book");
+    const double percentage = prepared.percentage;
+    if (!prepared.estimate || !std::isfinite(percentage) || percentage < 0 || percentage > 100)
+        return uiMessage("the_position_was_recognized_but_the_book_percentage_could_not_be_b70578");
+    const auto librariesMatch = [&] {
+        if (!prepared.framework.valid || fileStamp(QFileInfo(frameworkPath).canonicalFilePath()) != prepared.framework)
+            return false;
+        if (path.endsWith(".fb2", Qt::CaseInsensitive) && !prepared.fb2.valid) return false;
+        return !prepared.fb2.valid || fileStamp(QFileInfo(fb2WrapperPath).canonicalFilePath()) == prepared.fb2;
+    };
+    if (!librariesMatch()) return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
+    if (!prepared.file.valid || fileStamp(path) != prepared.file)
+        return uiMessage("the_file_profile_or_account_changed_retry_the_operation");
+    static QLibrary native(frameworkPath);
     native.setLoadHints(QLibrary::PreventUnloadHint);
     const auto instance = reinterpret_cast<void *(*)()>(native.resolve("_ZN10pocketbook2db9DbManager8InstanceEv"));
     const auto initProfile = reinterpret_cast<void (*)(void *)>(native.resolve("_ZN10pocketbook2db9DbManager11InitProfileEv"));
     const auto setPosition = reinterpret_cast<int (*)(void *, long long, const std::string &, int, long)>(native.resolve(
         "_ZN10pocketbook2db9DbManager11SetPositionExRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEil"));
-    if (!instance || !initProfile || !setPosition) return false;
-    if (path.endsWith(".fb2",Qt::CaseInsensitive) && (!prepared.fb2.valid ||
-        fileStamp(QFileInfo("/ebrmain/lib/libpbrdwrapper.so").canonicalFilePath())!=prepared.fb2)) return false;
-    const double percentage=prepared.percentage;
-    const QString incoming=prepared.native;
-    *error = uiMessage("the_position_does_not_match_this_book");
-    if (!prepared.coordinate || incoming.isEmpty()) return false;
-    *error = uiMessage("the_position_was_recognized_but_the_book_percentage_could_not_be_b70578");
-    if (!prepared.estimate || !std::isfinite(percentage) || percentage<0 || percentage>100) return false;
-    *error = uiMessage("close_all_books_in_the_built_in_reader_and_retry_sync");
-    if (readerFileState(path) != ReaderFileState::Closed) return false;
-    // Different paths can share one native book_id. Block all open books, including aliases.
-    const auto allBooksClosed=[] {
-        int tasks[128]; const int count=GetTaskList(tasks,128);
-        if (count<0 || count>=128) return false;
-        for (int i=0;i<count;++i) {
-            const auto *info=GetTaskInfo(tasks[i]);
-            if (!info) return false;
-            for (int j=0;j<info->nsubtasks;++j)
-                if (info->subtasks[j].book && *info->subtasks[j].book) return false;
-        }
-        return true;
-    };
-    if (!allBooksClosed()) return false;
-    QString current; qint64 bookId=0;
-    *error = uiMessage("the_reader_position_or_profile_has_changed_retry_sync");
-    if (readerProfile()!=profile || !readReaderPosition(path,&current,&bookId) || bookId<=0 || current!=expectedPosition) return false;
-    *error = uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
+    if (!instance || !initProfile || !setPosition)
+        return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
+    if (readerFileState(path) != ReaderFileState::Closed || !allBooksClosed())
+        return uiMessage("close_all_books_in_the_built_in_reader_and_retry_sync");
+    const auto before = ReaderDatabase(readerDatabasePath).position(path, profile);
+    if (!before || before->value != expectedPosition || readerProfile() != profile)
+        return uiMessage("the_reader_position_or_profile_has_changed_retry_sync");
     try {
-        void *db=instance();
-        if (!db) return false;
+        void *db = instance();
+        if (!db) return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
         initProfile(db);
-        if (readerProfile()!=profile || !allBooksClosed() ||
-            !readerPosition(path,&current) || current!=expectedPosition || fileStamp(path)!=prepared.file ||
-            fileStamp(QFileInfo("/ebrmain/lib/libframework2.so").canonicalFilePath())!=prepared.framework ||
-            (prepared.fb2.valid && fileStamp(QFileInfo("/ebrmain/lib/libpbrdwrapper.so").canonicalFilePath())!=prepared.fb2)) return false;
-        // The native Cloud setter owns timestamps and temporary percentage/100 counters.
-        // Those counters never determine the CFI or the winner of a conflict.
-        if (setPosition(db,bookId,incoming.toStdString(),qRound(percentage),long(QDateTime::currentSecsSinceEpoch()))!=0) return false;
-    } catch (const std::exception &) { return false; }
-    return readerProfile()==profile && allBooksClosed() && readerPosition(path,&current) && current==incoming;
+        // Release the snapshot before rechecking InkView and calling the native setter.
+        const auto current = ReaderDatabase(readerDatabasePath).position(path, profile);
+        if (!current || current->bookId != before->bookId || current->value != expectedPosition || readerProfile() != profile)
+            return uiMessage("the_reader_position_or_profile_has_changed_retry_sync");
+        if (fileStamp(path) != prepared.file) return uiMessage("the_file_profile_or_account_changed_retry_the_operation");
+        if (!librariesMatch()) return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
+        if (!allBooksClosed()) return uiMessage("close_all_books_in_the_built_in_reader_and_retry_sync");
+        const auto timestamp = readerTimestamp<long>(QDateTime::currentSecsSinceEpoch());
+        if (!timestamp) return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
+        // The native setter owns the temporary percentage/100 counters. Only the exact position is confirmed.
+        if (setPosition(db, before->bookId, prepared.native.toStdString(), qRound(percentage), *timestamp) != 0)
+            return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
+    } catch (const std::exception &) {
+        return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
+    }
+    const auto after = ReaderDatabase(readerDatabasePath).position(path, profile);
+    if (!after || after->bookId != before->bookId || after->value != prepared.native ||
+        readerProfile() != profile || !allBooksClosed())
+        return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
+    return {};
 #else
     Q_UNUSED(path) Q_UNUSED(expectedPosition) Q_UNUSED(prepared) Q_UNUSED(profile)
-    return false;
+    return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
 #endif
 }

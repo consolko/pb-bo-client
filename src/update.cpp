@@ -23,8 +23,6 @@
 #include <cstdio>
 #include <unistd.h>
 
-// Query strings may contain GitHub signed asset credentials. Never record them.
-static QString logUrl(const QUrl &url) { return url.adjusted(QUrl::RemoveUserInfo|QUrl::RemoveQuery|QUrl::RemoveFragment).toString().left(512); }
 static QJsonObject storageDetails(const QString &path) {
     const QStorageInfo storage(path);
     return {{"path",path},{"filesystem",QString::fromLatin1(storage.fileSystemType())},{"valid",storage.isValid()},
@@ -50,6 +48,21 @@ struct AttemptScan {
     int retained=0;
     qint64 bytes=0;
 };
+
+bool inspectAttempt(const QFileInfo &entry, SavedAttempt &attempt) {
+    if (!entry.fileName().startsWith("attempt-") || QUuid::fromString(entry.fileName().mid(8)).isNull() ||
+        !Ota::safeDirectory(entry.absoluteFilePath())) return false;
+    static const QSet<QString> owned{"archive.zip","bookorbit.next","release.json","release.sig","install.json"};
+    attempt.directory = entry.absoluteFilePath();
+    const auto files = QDir(attempt.directory).entryInfoList(
+        QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    for (const auto &file : files) {
+        if (!owned.contains(file.fileName()) || !file.isFile() || file.isSymLink()) attempt.unknown = true;
+    }
+    attempt.intent = QFileInfo::exists(attempt.directory + "/install.json");
+    return true;
+}
+
 bool removeAttempt(const SavedAttempt &attempt) {
     if (attempt.unknown) return false;
     for (const auto *name:{"archive.zip","bookorbit.next","release.json","release.sig","install.json"}) {
@@ -61,6 +74,7 @@ bool removeAttempt(const SavedAttempt &attempt) {
 }
 AttemptScan scanAttempts(const QString &root,const QString &destination,const FileCancellation &cancel) {
     AttemptScan result; QList<SavedAttempt> attempts;
+    if (fileCancelled(cancel)) return result;
     const auto entries=QDir(root+"/update").entryInfoList({"attempt-*"},QDir::Dirs|QDir::NoDotAndDotDot);
     // Most starts have no attempts; skip hashing the running executable.
     if (entries.isEmpty()) return result;
@@ -68,15 +82,10 @@ AttemptScan scanAttempts(const QString &root,const QString &destination,const Fi
     const auto targetHash=Ota::hashFile(destination);
     bool targetVerified=Ota::isRunningExecutable(destination);
     QString installedVersion=targetVerified ? Ota::version() : QString{};
-    const QSet<QString> owned{"archive.zip","bookorbit.next","release.json","release.sig","install.json"};
     for (const auto &entry:entries) {
         if (fileCancelled(cancel)) return result;
-        if (QUuid::fromString(entry.fileName().mid(8)).isNull() || !Ota::safeDirectory(entry.absoluteFilePath())) continue;
-        SavedAttempt attempt; attempt.directory=entry.absoluteFilePath();
-        for (const auto &file:QDir(attempt.directory).entryInfoList(QDir::AllEntries|QDir::Hidden|QDir::System|QDir::NoDotAndDotDot)) {
-            if (!owned.contains(file.fileName()) || !file.isFile() || file.isSymLink()) attempt.unknown=true;
-        }
-        attempt.intent=QFileInfo::exists(attempt.directory+"/install.json");
+        SavedAttempt attempt;
+        if (!inspectAttempt(entry, attempt)) continue;
         attempt.marker=QJsonDocument::fromJson(Ota::read(attempt.directory+"/install.json",maxInstallIntent)).object();
         QString error;
         attempt.metadata=Ota::verifyManifest(Ota::read(attempt.directory+"/release.json",65536),
@@ -128,8 +137,9 @@ AttemptScan scanAttempts(const QString &root,const QString &destination,const Fi
 }
 }
 
-UpdateManager::UpdateManager(Client *c,QString data,QString path,QObject *parent)
-    : QObject(parent),client(c),root(std::move(data)),executable(std::move(path)),apiBase("https://api.github.com") {
+UpdateManager::UpdateManager(FileExecutor &executor, Client *c, QString data, QString path, QObject *parent)
+    : QObject(parent), files(executor), client(c), root(std::move(data)), executable(std::move(path)),
+      apiBase("https://api.github.com") {
     network.setTransferTimeout(30000);
     const bool directoryReady=QDir().mkpath(root+"/update");
     auto preferences=QJsonDocument::fromJson(Ota::read(root+"/update/preferences.json",maxUpdateSettings)).object();
@@ -147,19 +157,48 @@ UpdateManager::UpdateManager(Client *c,QString data,QString path,QObject *parent
     connect(client,&Client::diagnosticsEnabled,this,&UpdateManager::traceContext);
     totalDeadline.setSingleShot(true);
     connect(&totalDeadline,&QTimer::timeout,this,[this] { fail(trUpdate("The update request timed out.")); });
+    automaticTimer.setSingleShot(true);
+    connect(&automaticTimer, &QTimer::timeout, this, &UpdateManager::automaticCheck);
+}
 
-}
 UpdateManager::~UpdateManager() {
-    if(fileTask) fileTask->store(true);
-    discardAttempt();
+    // Leave prepared files and installation receipts for recovery at next startup.
+    automaticTimer.stop();
+    stopPending();
 }
+
+bool UpdateManager::startRequest(int timeoutMs) {
+    const auto run = ++generation;
+    totalDeadline.start(timeoutMs);
+    const QPointer<UpdateManager> manager(this);
+    emit changed();
+    // A direct handler may have cancelled the request or closed the manager.
+    return manager && manager->generation == run;
+}
+
+void UpdateManager::stopPending() {
+    ++generation; // abort() can emit finished() synchronously.
+    totalDeadline.stop();
+    if (fileTask) {
+        fileTask->store(true);
+        fileTask.reset();
+    }
+    if (active) {
+        active->abort();
+        active.clear();
+    }
+}
+
 void UpdateManager::discardAttempt() {
     if (attemptDir.isEmpty()) return;
-    attemptDir.clear();
-    const auto data=root,destination=executable;
-    client->files.submit(this,[data,destination](const FileCancellation &cancel) {
-        return scanAttempts(data,destination,cancel);
-    },[](const AttemptScan &,bool) {});
+    // A user cancellation can race with a completed verification still waiting
+    // for GUI delivery. Discard only that download, never an install receipt.
+    const auto directory = std::exchange(attemptDir, {});
+    files.submit(this, [directory](const FileCancellation &cancel) {
+        SavedAttempt attempt;
+        return !fileCancelled(cancel) && inspectAttempt(QFileInfo(directory), attempt) &&
+               !attempt.intent && removeAttempt(attempt);
+    }, [](bool, bool) {});
 }
 
 QString UpdateManager::version() const { return Ota::version(); }
@@ -180,7 +219,7 @@ void UpdateManager::trace(const QString &event,QJsonObject fields) {
 }
 void UpdateManager::traceContext() {
     QJsonObject device; const auto blocker=updateDeviceError(&device);
-    trace("context",{{"installed",version()},{"executable",executable},{"source",logUrl(apiBase)},
+    trace("context",{{"installed",version()},{"executable",executable},{"source",apiBase.toString(QUrl::FullyEncoded)},
           {"device",device},{"installBlocker",blocker.code},
           {"storage",storageDetails(root)},{"stagedBytes",attemptDir.isEmpty() ? 0 : QFileInfo(attemptDir+"/bookorbit.next").size()}});
 }
@@ -238,8 +277,9 @@ void UpdateManager::setAutomatic(bool value) {
 }
 void UpdateManager::windowReady() {
     if(startupDone) return;
-    startupDone=true; trace("ui.ready"); emit startupCommitted();
-    QTimer::singleShot(2000,this,&UpdateManager::automaticCheck);
+    startupDone=true; trace("ui.ready");
+    automaticTimer.start(2000);
+    emit startupCommitted();
 }
 void UpdateManager::automaticCheck() {
     if(automaticAttempted || !automatic() || !networkConnected() || !startupDone) { trace("automatic.skipped",{{"enabled",automatic()},{"connected",networkConnected()},{"startupDone",startupDone}}); return; }
@@ -254,7 +294,7 @@ void UpdateManager::automaticCheck() {
 void UpdateManager::check() { checkRelease(true); }
 void UpdateManager::fail(const UiMessage &error) {
     trace("failed",{{"reason",error.code}});
-    ++generation; if(fileTask) fileTask->store(true); fileTask.reset(); totalDeadline.stop(); if(active) active->abort(); active.clear();
+    stopPending();
     discardAttempt();
     phase="error"; notice=error; emit changed();
 }
@@ -268,13 +308,13 @@ bool UpdateManager::allowed(const QUrl &url) const {
         QStringList{"api.github.com","github.com","release-assets.githubusercontent.com","objects.githubusercontent.com"}.contains(url.host());
 }
 void UpdateManager::fetch(QUrl url,qint64 limit,std::function<void(QByteArray,int,QString)> done,int redirects,bool conditional) {
-    if(!allowed(url)||redirects<0) { trace("url.rejected",{{"url",logUrl(url)},{"redirectsLeft",redirects}}); fail(trUpdate("The update server returned an unsafe download address.")); return; }
+    if(!allowed(url)||redirects<0) { trace("url.rejected",{{"url",url.toString(QUrl::FullyEncoded)},{"redirectsLeft",redirects}}); fail(trUpdate("The update server returned an unsafe download address.")); return; }
     QNetworkRequest request(url); request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
     request.setRawHeader("User-Agent",("BookOrbit/"+version()).toUtf8());
     request.setRawHeader("Accept","application/vnd.github+json"); request.setRawHeader("X-GitHub-Api-Version","2022-11-28");
     const bool latest=url.path().endsWith("/releases/latest");
     if(latest && conditional && !cache["release"].toObject().isEmpty() && !cache["etag"].toString().isEmpty()) request.setRawHeader("If-None-Match",cache["etag"].toString().toUtf8());
-    trace("http.request",{{"url",logUrl(url)},{"redirectsLeft",redirects}});
+    trace("http.request",{{"url",url.toString(QUrl::FullyEncoded)},{"redirectsLeft",redirects}});
     auto *reply=network.get(request); active=reply; const int run=generation;
     auto data=std::make_shared<QByteArray>();
     connect(reply,&QNetworkReply::readyRead,this,[=,this] {
@@ -285,7 +325,7 @@ void UpdateManager::fetch(QUrl url,qint64 limit,std::function<void(QByteArray,in
     connect(reply,&QNetworkReply::finished,this,[=,this] {
         reply->deleteLater(); if(run!=generation) return; active.clear();
         const int status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        trace("http.finished",{{"url",logUrl(url)},{"http",status},{"networkError",int(reply->error())}});
+        trace("http.finished",{{"url",url.toString(QUrl::FullyEncoded)},{"http",status},{"networkError",int(reply->error())}});
         if(status>=300 && status<400 && status!=304) { fetch(url.resolved(reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl()),limit,done,redirects-1,conditional); return; }
         if(status==403 || status==429) {
             bool ok=false; const auto seconds=reply->rawHeader("Retry-After").toLongLong(&ok);
@@ -309,7 +349,8 @@ void UpdateManager::checkRelease(bool manual) {
     if(QDateTime::currentSecsSinceEpoch()<cache["retryAfter"].toInteger()) { if(manual) fail(trUpdate("The update server asked to wait. Try again later.")); return; }
     if(manual && !connectNetwork()) { fail(trUpdate("Connect to the network to check updates.")); return; }
     trace("check.requested",{{"manual",manual}});
-    ++generation; phase="checking"; notice.clear(); prepared={}; candidateVersion.clear(); releaseNotes.clear(); emit changed(); totalDeadline.start(30000);
+    phase="checking"; notice.clear(); prepared={}; candidateVersion.clear(); releaseNotes.clear();
+    if (!startRequest(30000)) return;
     QUrl endpoint(apiBase.toString()+"/repos/consolko/pb-bo-client/releases/latest");
     fetch(endpoint,maxReleaseResponse,[this](QByteArray data,int code,QString etag) { receiveRelease(data,code,etag); });
 }
@@ -336,21 +377,22 @@ void UpdateManager::receiveRelease(QByteArray data,int code,const QString &etag)
 void UpdateManager::cancel() {
     if(phase!="checking" && phase!="downloading" && phase!="verifying") return;
     trace("cancelled",{{"progress",fraction}});
-    ++generation; if(fileTask) fileTask->store(true); fileTask.reset(); totalDeadline.stop(); if(active) active->abort(); active.clear();
+    stopPending();
     discardAttempt();
     phase=candidateVersion.isEmpty()?"idle":"available"; notice=trUpdate("Update download cancelled."); emit changed();
 }
 void UpdateManager::download() {
     if (phase!="available" || active) { trace("download.ignored"); return; }
     const auto run=++generation; const auto data=root,destination=executable;
-    phase="verifying"; emit changed();
-    fileTask=client->files.submit(this,[data,destination](const FileCancellation &cancel) { return scanAttempts(data,destination,cancel); },
+    phase="verifying";
+    fileTask=files.submit(this,[data,destination](const FileCancellation &cancel) { return scanAttempts(data,destination,cancel); },
         [this,run](const AttemptScan &result,bool cancelled) {
             if (cancelled || run!=generation) return;
             fileTask.reset();
             if (result.blocked) { fail(trUpdate("Update recovery files need attention. New downloads are blocked to preserve them.")); return; }
             beginDownload();
         });
+    emit changed();
 }
 void UpdateManager::beginDownload() {
     trace("download.requested",{{"storage",storageDetails(root)}});
@@ -359,7 +401,8 @@ void UpdateManager::beginDownload() {
     if(!connectNetwork()) { fail(trUpdate("Connect to the network to download the update.")); return; }
     attemptDir=root+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
     if(!QDir().mkpath(attemptDir)) { fail(trUpdate("Could not save the update download.")); return; }
-    ++generation; phase="downloading"; fraction=0; notice.clear(); emit changed(); totalDeadline.start(600000);
+    phase="downloading"; fraction=0; notice.clear();
+    if (!startRequest(600000)) return;
     fetch(checksumsUrl,4096,[this](QByteArray data,int,QString) {
         zipDigest.clear();
         for(const auto &line:data.split('\n')) {
@@ -374,14 +417,14 @@ void UpdateManager::beginDownload() {
     });
 }
 void UpdateManager::downloadZip(QUrl url,int redirects) {
-    if(!allowed(url)||redirects<0) { trace("url.rejected",{{"url",logUrl(url)},{"redirectsLeft",redirects}}); fail(trUpdate("The update server returned an unsafe download address.")); return; }
+    if(!allowed(url)||redirects<0) { trace("url.rejected",{{"url",url.toString(QUrl::FullyEncoded)},{"redirectsLeft",redirects}}); fail(trUpdate("The update server returned an unsafe download address.")); return; }
     auto out=std::make_shared<QSaveFile>(attemptDir+"/archive.zip"); out->setDirectWriteFallback(false);
     if(!out->open(QIODevice::WriteOnly)) { trace("archive.open.failed",{{"detail",out->errorString()}}); fail(trUpdate("Could not save the update download.")); return; }
     auto hash=std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
     auto size=std::make_shared<qint64>(0);
     QNetworkRequest request(url); request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::ManualRedirectPolicy);
     request.setRawHeader("User-Agent",("BookOrbit/"+version()).toUtf8());
-    trace("http.request",{{"url",logUrl(url)},{"redirectsLeft",redirects}});
+    trace("http.request",{{"url",url.toString(QUrl::FullyEncoded)},{"redirectsLeft",redirects}});
     auto *reply=network.get(request); active=reply; const int run=generation;
     reply->setReadBufferSize(65536);
     connect(reply,&QNetworkReply::readyRead,this,[=,this] {
@@ -397,7 +440,7 @@ void UpdateManager::downloadZip(QUrl url,int redirects) {
     connect(reply,&QNetworkReply::finished,this,[=,this] {
         reply->deleteLater(); if(run!=generation) return; active.clear();
         const int status=reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
-        trace("http.finished",{{"url",logUrl(url)},{"http",status},{"networkError",int(reply->error())}});
+        trace("http.finished",{{"url",url.toString(QUrl::FullyEncoded)},{"http",status},{"networkError",int(reply->error())}});
         if(status>=300 && status<400) { out->cancelWriting(); downloadZip(url.resolved(reply->attribute(QNetworkRequest::RedirectionTargetAttribute).toUrl()),redirects-1); return; }
         const auto actual=QString::fromLatin1(hash->result().toHex());
         trace("archive.received",{{"bytes",*size},{"expectedBytes",archiveSize},{"sha256",actual},{"expectedSha256",zipDigest}});
@@ -408,18 +451,20 @@ void UpdateManager::downloadZip(QUrl url,int redirects) {
 }
 void UpdateManager::verifyArchive() {
     const auto run=generation;
-    phase="verifying"; notice=trUpdate("Verifying the update package…"); trace("verify.started"); emit changed();
+    phase="verifying"; notice=trUpdate("Verifying the update package…"); trace("verify.started");
     const auto directory=attemptDir,version=candidateVersion;
-    fileTask=client->files.submit(this,[directory,version](const FileCancellation &cancel) {
+    fileTask=files.submit(this,[directory,version](const FileCancellation &cancel) {
         QJsonObject prepared; QString error;
-        bool ok=Ota::stageArchive(directory+"/archive.zip",directory+"/bookorbit.next",version,&prepared,&error);
-        if(ok && !fileCancelled(cancel)) {
+        bool ok = !fileCancelled(cancel) &&
+            Ota::stageArchive(directory+"/archive.zip",directory+"/bookorbit.next",version,&prepared,&error);
+        if (ok) {
             Zip archive(directory+"/archive.zip");
-            ok=Ota::save(directory+"/release.json",archive.read("release.json",65536),&error) &&
+            ok=!fileCancelled(cancel) && Ota::save(directory+"/release.json",archive.read("release.json",65536),&error) &&
                Ota::save(directory+"/release.sig",archive.read("release.sig",64),&error);
         }
         QFile::remove(directory+"/archive.zip");
-        if(!ok || fileCancelled(cancel)) {
+        // A complete, signed package can be recovered even if the UI is gone.
+        if (!ok) {
             QFile::remove(directory+"/bookorbit.next"); QFile::remove(directory+"/release.json");
             QFile::remove(directory+"/release.sig"); QDir().rmdir(directory);
         }
@@ -435,6 +480,7 @@ void UpdateManager::verifyArchive() {
         trace("verify.ready",{{"sha256",prepared["sha256"]},{"bytes",prepared["bytes"]}});
         notice=canInstall() ? trUpdate("The update is verified. Press Install and close to apply it.") : updateDeviceError(); emit changed();
     });
+    emit changed();
 }
 
 void UpdateManager::install() {
@@ -447,13 +493,26 @@ void UpdateManager::install() {
         trace("install.blocked",{{"reason","unverified executable path"}});
         notice=trUpdate("Cannot safely identify the running application. Update installation is blocked."); emit changed(); return;
     }
-    if(active || !client->prepareUpdate()) { trace("install.blocked",{{"reason","client busy"}}); notice=trUpdate("Finish the current operation before updating."); emit changed(); return; }
+    const QPointer<UpdateManager> manager(this);
+    const QPointer<Client> owner(client);
+    const bool locked = !active && owner->prepareUpdate();
+    if (!manager) {
+        // prepareUpdate() notifies observers synchronously, before submission.
+        if (locked && owner) owner->cancelUpdate();
+        return;
+    }
+    if (!locked) {
+        trace("install.blocked", {{"reason", "client busy"}});
+        notice = trUpdate("Finish the current operation before updating.");
+        emit changed();
+        return;
+    }
     installPrepared(confirmOnly);
 }
 void UpdateManager::recoverAttempts() {
     phase="recovering";
     const auto run=generation; const auto data=root,destination=executable;
-    fileTask=client->files.submit(this,[data,destination](const FileCancellation &cancel) {
+    fileTask=files.submit(this,[data,destination](const FileCancellation &cancel) {
         return scanAttempts(data,destination,cancel);
     },[this,run](const AttemptScan &result,bool cancelled) {
         if (cancelled || run!=generation) return;
@@ -465,16 +524,22 @@ void UpdateManager::recoverAttempts() {
                               trUpdate("A verified update was retained. Retry installation when ready.");
         } else { phase="idle"; if (result.blocked) notice=trUpdate("Update recovery files need attention. New downloads are blocked to preserve them."); }
         trace("recovery.finished",{{"retained",result.retained},{"stagedBytes",result.bytes},{"blocked",result.blocked}});
+        if (std::exchange(automaticDeferred,false) && phase=="idle") automaticTimer.start(0);
         emit changed();
-        if (std::exchange(automaticDeferred,false) && phase=="idle") QTimer::singleShot(0,this,&UpdateManager::automaticCheck);
     });
 }
 
 void UpdateManager::installPrepared(bool confirmOnly) {
-    phase="installing"; notice=trUpdate("Installing the update…"); trace("install.started"); emit changed();
+    phase = "installing";
+    notice = trUpdate("Installing the update…");
+    trace("install.started");
     const auto directory=attemptDir,destination=executable; const auto manifest=prepared;
-    fileTask=client->files.submit(this,[directory,destination,manifest,confirmOnly](const FileCancellation &) {
-        // Finish the atomic replacement even when the application is closing.
+    // The client owns the lock, so installation outlives the optional UI receiver.
+    files.submit(client, [directory,destination,manifest,confirmOnly](const FileCancellation &cancel) {
+        const auto initialState = confirmOnly ? Ota::InstallState::ReplacedUnconfirmed
+                                              : Ota::InstallState::FailedBeforeReplace;
+        // Shutdown can cancel queued work, but must let a running replacement finish.
+        if (fileCancelled(cancel)) return Ota::InstallResult{initialState, "install.shutdown"};
         FileCancellationScope uninterruptible({});
         QString error;
         auto intent=QJsonDocument::fromJson(Ota::read(directory+"/install.json",maxInstallIntent)).object();
@@ -486,7 +551,7 @@ void UpdateManager::installPrepared(bool confirmOnly) {
         }
         // The last receipt must survive removal of either signed metadata file.
         if(!Ota::saveJson(directory+"/install.json",intent,&error))
-            return Ota::InstallResult{confirmOnly ? Ota::InstallState::ReplacedUnconfirmed : Ota::InstallState::FailedBeforeReplace,error};
+            return Ota::InstallResult{initialState, error};
         auto result=confirmOnly ? Ota::finishInstall(directory+"/bookorbit.next",destination,manifest) :
                                  Ota::install(directory+"/bookorbit.next",destination,manifest);
         if(result.state==Ota::InstallState::Complete) {
@@ -501,24 +566,36 @@ void UpdateManager::installPrepared(bool confirmOnly) {
             }
         }
         return result;
-    },[this](const Ota::InstallResult &result,bool) {
-        fileTask.reset(); client->cancelUpdate();
-        trace("install.result",{{"result",int(result.state)},{"detail",result.detail}});
-        switch(result.state) {
-        case Ota::InstallState::FailedBeforeReplace:
-            phase="ready"; notice=trUpdate("Installation stopped before replacement. The prepared update was kept; retry installation."); break;
-        case Ota::InstallState::ReplacedUnconfirmed:
-            phase="unconfirmed"; notice=trUpdate("The application was replaced, but saving was not confirmed. The prepared update was kept; retry confirmation."); break;
-        case Ota::InstallState::InstalledCleanupPending:
-            phase="cleanup_pending"; notice=trUpdate("Update installed, but temporary files could not be removed. Retry cleanup."); break;
-        case Ota::InstallState::Complete:
-            attemptDir.clear(); phase="installed";
-            notice=trUpdate("Update installed. Open BookOrbit again from the applications menu.");
-#ifdef POCKETBOOK_DEVICE
-            QTimer::singleShot(2000,qApp,&QCoreApplication::quit);
-#endif
-            break;
-        }
-        emit changed();
+    }, [owner = client, manager = QPointer<UpdateManager>(this)](const Ota::InstallResult &result, bool) {
+        owner->cancelUpdate();
+        if (manager) manager->installationFinished(result);
     });
+    emit changed();
+}
+
+void UpdateManager::installationFinished(const Ota::InstallResult &result) {
+    trace("install.result", {{"result", int(result.state)}, {"detail", result.detail}});
+    switch (result.state) {
+    case Ota::InstallState::FailedBeforeReplace:
+        phase = "ready";
+        notice = trUpdate("Installation stopped before replacement. The prepared update was kept; retry installation.");
+        break;
+    case Ota::InstallState::ReplacedUnconfirmed:
+        phase = "unconfirmed";
+        notice = trUpdate("The application was replaced, but saving was not confirmed. The prepared update was kept; retry confirmation.");
+        break;
+    case Ota::InstallState::InstalledCleanupPending:
+        phase = "cleanup_pending";
+        notice = trUpdate("Update installed, but temporary files could not be removed. Retry cleanup.");
+        break;
+    case Ota::InstallState::Complete:
+        attemptDir.clear();
+        phase = "installed";
+        notice = trUpdate("Update installed. Open BookOrbit again from the applications menu.");
+#ifdef POCKETBOOK_DEVICE
+        QTimer::singleShot(2000, this, &QCoreApplication::quit);
+#endif
+        break;
+    }
+    emit changed();
 }

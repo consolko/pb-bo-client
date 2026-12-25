@@ -1428,5 +1428,49 @@ Choose a book from the catalog.</translation>
     <message><source>Verifying the update package…</source><translation>Verifying the update package…</translation></message>
     <message><source>Installing the update…</source><translation>Installing the update…</translation></message>
 <message><source>Loading downloaded books…</source><translation>Loading downloaded books…</translation></message>
+    <message>
+      <source>Синхронизировано %1 из %2</source>
+      <translation>Synced: %1 of %2</translation>
+    </message>
+    <message>
+      <source>Ожидают сверки: %1 · нужно действие: %2</source>
+      <translation>Waiting: %1 · needs attention: %2</translation>
+    </message>
+    <message>
+      <source>Все (%1)</source>
+      <translation>All (%1)</translation>
+    </message>
+    <message>
+      <source>Ожидают сверки (%1)</source>
+      <translation>Waiting (%1)</translation>
+    </message>
+    <message>
+      <source>Нужно действие (%1)</source>
+      <translation>Needs attention (%1)</translation>
+    </message>
+    <message>
+      <source>Синхронизированы (%1)</source>
+      <translation>Synced (%1)</translation>
+    </message>
+    <message>
+      <source>Завершено файлов: %1 из %2</source>
+      <translation>Files completed: %1 of %2</translation>
+    </message>
+    <message>
+      <source>Найдено: %1</source>
+      <translation>Found: %1</translation>
+    </message>
+    <message>
+      <source>Ещё книг без поддержки синхронизации позиции: %1</source>
+      <translation>Other books without position sync support: %1</translation>
+    </message>
+    <message>
+      <source>Найдено: %1 · показаны %2–%3</source>
+      <translation>Found: %1 · showing %2–%3</translation>
+    </message>
+    <message>
+      <source>Книги %1–%2 из %3</source>
+      <translation>Books %1–%2 of %3</translation>
+    </message>
 </context>
 </TS>

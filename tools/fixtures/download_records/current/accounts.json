@@ -1,0 +1,9 @@
+{
+  "accounts": [
+    {
+      "server": "https://fixture.invalid",
+      "username": "reader"
+    }
+  ],
+  "selected": 0
+}

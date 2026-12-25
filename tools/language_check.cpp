@@ -8,6 +8,8 @@
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQmlComponent>
+#include <memory>
 #include <QQuickWindow>
 #include <QQuickItem>
 #include <QTemporaryDir>
@@ -53,13 +55,23 @@ int main(int argc, char **argv) {
     require(storage.isValid(), "isolated preferences");
     InterfaceTranslation translation;
     translation.apply("de_DE", "system");
-    Client client(QUrl("https://example.invalid"), storage.path()); require(waitForLibrary(client),"registry snapshot loaded");
+#ifndef POCKETBOOK_DEVICE
+    const auto unsupportedWrite = saveReaderPosition({}, {}, {}, {});
+    require(unsupportedWrite.text() == "Native position saving is unavailable for this firmware.",
+            "desktop reader adapter reports the unsupported native write in English");
+#endif
+    FileExecutor files;
+    Client client(files, QUrl("https://example.invalid"), storage.path());
+    require(waitForLibrary(client),"registry snapshot loaded");
     require(client.language() == "system", "first launch follows system without persisting a manual choice");
     const auto scope=ClientWorkerCheck::scope(client);
+    const QString markupTitle = "<b>A & B</b>";
+    const QString markupDescription = "<i>First</i> & second\nThird";
     const QByteArray content("language fixture");
     for(int id=1;id<=7;++id) {
         const QJsonObject file{{"id",id},{"format","epub"},{"role","primary"}};
-        const QJsonObject book{{"id",id},{"title","Message "+QString::number(id)},{"selectedFile",file},{"files",QJsonArray{file}}};
+        const QJsonObject book{{"id",id},{"title",id == 1 ? markupTitle : "Message "+QString::number(id)},
+            {"description",id == 1 ? markupDescription : QString()},{"selectedFile",file},{"files",QJsonArray{file}}};
         QJsonObject status{{"state","error"},{"profile",readerProfile()}};
         if(id==2) status["text"]="The server returned HTTP 503. Check the address and try again.";
         if(id==3) status["text"]=QString::fromUtf8("Сервер ответил HTTP 503. Проверьте адрес и повторите.");
@@ -89,7 +101,7 @@ int main(int argc, char **argv) {
         require(reasons[1]==expected && reasons[2]==expected && reasons[3]==expected,"coded and legacy HTTP statuses render in the current language");
         require(reasons[4]==synced && reasons[5]==fallback && reasons[6]==fallback && reasons[7]==fallback,"legacy static text and invalid messages use safe localization");
     };
-    UpdateManager updater(&client,storage.path(),QCoreApplication::applicationFilePath());
+    UpdateManager updater(files, &client, storage.path(), QCoreApplication::applicationFilePath());
     updater.install();
     QQmlApplicationEngine engine;
 #ifdef POCKETBOOK_DEVICE
@@ -124,13 +136,35 @@ int main(int argc, char **argv) {
             require(!image.isNull() && image.save(QString::fromLocal8Bit(argv[1])+"/"+name+".png"), "rendered screenshot saved");
         }
     };
+    auto checkCounts = [&](bool russian) {
+        QQmlComponent filters(&engine, QUrl("qrc:/SyncFilters.qml"));
+        for (int count : {0, 1, 12}) {
+            const QVariantMap counts{{"total",count}, {"synced",count}, {"waiting",0}, {"attention",0}};
+            const QVariantMap context{{"syncData",counts}, {"syncFilter","all"}, {"u",1.0}};
+            std::unique_ptr<QObject> page(filters.createWithInitialProperties({{"appWindow",context}}));
+            require(bool(page), "create the shipped Sync filters with fixture counts");
+            const auto summary = page->findChild<QObject *>("syncSummaryText");
+            const auto selector = page->findChild<QObject *>("syncFilter");
+            const auto expected = russian ? QStringLiteral("Синхронизировано %1 из %2") : QStringLiteral("Synced: %1 of %2");
+            const auto all = russian ? QStringLiteral("Все (%1)") : QStringLiteral("All (%1)");
+            require(summary && summary->property("text").toString() == expected.arg(count).arg(count) &&
+                    selector && selector->property("currentText").toString() == all.arg(count),
+                    "sync summary and filter show the localized 0, 1 or multiple count");
+        }
+    };
     require(item("catalogTab")->property("text").toString() == "Catalog", "unsupported system renders English");
+    checkCounts(false);
     snapshot("catalog-en");
-    window->setProperty("settings", true);
+    require(QMetaObject::invokeMethod(window, "editConnection"), "open settings");
     snapshot("settings-en");
     require(QMetaObject::invokeMethod(item("languageSelector"), "activated", Q_ARG(int, 2)), "choose Russian through settings");
     settle();
-    require(client.language() == "ru" && item("catalogTab")->property("text").toString() == "Каталог", "settings change translates QML immediately");
+    require(client.language() == "ru" && item("addConnection")->property("text").toString() == "Добавить", "settings change translates QML immediately");
+#ifndef POCKETBOOK_DEVICE
+    require(unsupportedWrite.text() == "Штатный механизм сохранения позиции недоступен для этой прошивки.",
+            "the same native write error follows the selected language");
+#endif
+    checkCounts(true);
     require(client.status() == "Язык сохранён.", "C++ feedback translated immediately");
     require(translatedText("Progress synced") == "Прогресс синхронизирован", "saved English sync result translated to Russian");
     const auto russianHttp=QString::fromUtf8("Сервер ответил HTTP 503. Проверьте адрес и повторите.");
@@ -149,6 +183,9 @@ int main(int argc, char **argv) {
         .arg(uiMessage("verification_cancelled")).arg(3).arg(1).arg(1).arg(0).arg(1);
     require(summary.text().contains(QString::fromUtf8("Проверка отменена")) && UiMessage::fromJson(summary.toJson()).text()==summary.text(),"nested summary message and counters survive serialization");
     snapshot("settings-ru");
+    require(QMetaObject::invokeMethod(window, "back"), "return from translated settings");
+    settle();
+    require(item("catalogTab")->property("text").toString() == "Каталог", "recreated catalog uses Russian");
     {
         Client restarted(QUrl("https://example.invalid"), storage.path()); require(waitForLibrary(restarted),"registry snapshot loaded");
         require(restarted.language() == "ru", "explicit choice survives restart");
@@ -167,14 +204,55 @@ int main(int argc, char **argv) {
     const auto saved = QJsonDocument::fromJson(preferences.readAll()).object();
     require(saved["language"] == "en" && saved["diagnosticLogging"].toBool(), "language save preserves other preferences");
     preferences.close();
-    window->setProperty("addingConnection", true);
+    require(QMetaObject::invokeMethod(window, "connectionForm", Q_ARG(QVariant, false)), "open the current connection form");
     snapshot("connection-en");
-    window->setProperty("addingConnection", false);
+    require(item("passwordField")->property("visible").toBool(), "connection form rendered in English");
+    require(QMetaObject::invokeMethod(window, "back"), "return from the connection form");
+    settle();
     require(client.setLanguage("system") && client.language() == "system", "manual override can be cleared");
     require(item("catalogTab")->property("text").toString() == "Catalog", "return to unsupported system uses English");
     require(QFile::remove(storage.path()+"/preferences.json") && QDir().mkdir(storage.path()+"/preferences.json"), "simulate preference write failure");
     require(!client.setLanguage("ru") && client.language() == "system", "failed save keeps previous language");
     require(client.status() == "Could not save the language setting.", "language save error is visible");
+    auto literal = [&](QObject *label, const QString &expected, const char *message) {
+        require(label && label->property("text").toString() == expected &&
+                label->property("textFormat").toInt() == Qt::PlainText &&
+                label->property("textFormat").isValid(), message);
+    };
+    client.showSyncFile(1); settle();
+    literal(item("detailTitle"), markupTitle, "stored book title displays markup literally");
+    literal(item("detailDescription"), markupDescription, "stored multiline description displays markup literally");
+    client.closeDetail();
+    const QString markupUser = "<i>Reader & Co</i>";
+    require(client.configure(client.server(), markupUser) && waitForLibrary(client), "select an account whose name contains markup");
+    require(QMetaObject::invokeMethod(window, "editConnection"), "open settings for the markup account"); settle();
+    literal(item("settingsAccountLabel"), markupUser + " · " + client.server(), "settings display the literal account name");
+    auto selector = item("accountSelector");
+    const auto accountText = markupUser + " · " + client.server();
+    require(selector->property("contentItem").value<QQuickItem *>()->property("text").toString() == accountText,
+            "selected connection retains the literal account name");
+    auto popup = selector->property("popup").value<QObject *>();
+    require(popup && QMetaObject::invokeMethod(popup, "open"), "expand saved connections"); settle();
+    auto optionAt = [&](QObject *list, int index) {
+        QQuickItem *option = nullptr;
+        require(list && QMetaObject::invokeMethod(list, "itemAtIndex", Q_RETURN_ARG(QQuickItem *, option), Q_ARG(int, index)) && option,
+                "expected option exists in the visible list");
+        return option;
+    };
+    auto accountOption = optionAt(popup->property("contentItem").value<QQuickItem *>(), selector->property("currentIndex").toInt());
+    literal(accountOption->property("contentItem").value<QQuickItem *>(), accountText, "saved account option renders its literal name");
+    require(QMetaObject::invokeMethod(popup, "close"), "close saved connections");
+    require(QMetaObject::invokeMethod(window, "openFolders"), "open the folder chooser"); settle();
+    const QString folder = "<b>Books";
+    const QString folderPath = Client::storageRoot() + "/" + folder;
+    window->setProperty("folderPath", folderPath); settle();
+    literal(item("folderPathLabel"), folderPath, "current folder path displays markup literally");
+    // Inject one listing row so the native check also covers names disallowed by FAT.
+    auto list = item("folderList");
+    const QVariantList rows{QVariantMap{{"name", folder}, {"path", folderPath + "/" + folder}}};
+    require(list->setProperty("model", rows), "supply folder markup fixture"); settle();
+    auto option = optionAt(list, 0);
+    literal(option->property("contentItem").value<QQuickItem *>(), folder + "  ›", "folder option renders its literal name");
     require(warnings == 0, "no QML warnings in either language");
     std::puts("PASS: language checks");
 }

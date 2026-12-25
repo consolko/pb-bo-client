@@ -4,14 +4,17 @@
 #include "update.h"
 #include "check_wait.h"
 #include "worker_gate.h"
+#include "file_work.h"
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickWindow>
 #include <QQuickItem>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QTemporaryDir>
+#include <QSemaphore>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QHostAddress>
@@ -20,6 +23,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
+#include <cstdarg>
+#include <fcntl.h>
+#include <memory>
+#include <mutex>
 #include <sys/stat.h>
 
 struct UpdateManagerCheck {
@@ -31,8 +38,15 @@ struct UpdateManagerCheck {
     static void ready(UpdateManager &updater, const QJsonObject &manifest) {
         updater.prepared=manifest; updater.phase="ready";
     }
-    static void verify(UpdateManager &updater,const QString &directory) {
-        ++updater.generation; updater.attemptDir=directory; updater.candidateVersion=Ota::version(); updater.verifyArchive();
+    static void verify(UpdateManager &updater,const QString &directory, const QString &version=Ota::version()) {
+        ++updater.generation; updater.attemptDir=directory; updater.candidateVersion=version; updater.verifyArchive();
+    }
+    static FileCancellation task(const UpdateManager &updater) { return updater.fileTask; }
+    static QNetworkReply *reply(const UpdateManager &updater) { return updater.active.data(); }
+    static bool installRecovered(UpdateManager &updater) {
+        if (!updater.client->prepareUpdate()) return false;
+        updater.installPrepared(updater.phase=="unconfirmed");
+        return true;
     }
     static void install(UpdateManager &updater,const QString &directory,const QJsonObject &manifest,bool confirm=false) {
         updater.attemptDir=directory; updater.prepared=manifest;
@@ -51,40 +65,96 @@ struct UpdateManagerCheck {
 };
 
 #ifdef BOOKORBIT_FSYNC_CHECK
-enum class SyncFailure { None, File, Directory };
-static SyncFailure syncFailure=SyncFailure::None;
-static QStringList syncCalls;
-static QString syncTarget,syncStaged;
-static QByteArray targetAtDirectorySync;
-static bool stagedAtDirectorySync=false;
-static bool cleanupFailure=false;
-static QString unlinkFailurePath,rmdirFailurePath;
+enum class SyncFailure { None, File, Directory, DirectoryOpen, ReplaceName };
+struct InstallGate {
+    QSemaphore entered, resume;
+};
+struct Fault {
+    SyncFailure sync=SyncFailure::None;
+    QString target{}, unlinkPath{}, rmdirPath{};
+    std::shared_ptr<InstallGate> installGate{};
+};
+static std::mutex faultMutex;
+static Fault activeFault;
+static void setFault(Fault fault={}) {
+    std::lock_guard lock(faultMutex);
+    activeFault=std::move(fault);
+}
+static Fault faultSnapshot() {
+    std::lock_guard lock(faultMutex);
+    return activeFault;
+}
+struct SyncTrace {
+    QString target, staged;
+    QStringList calls;
+    QByteArray targetAtDirectorySync;
+    bool stagedAtDirectorySync=false;
+};
+static thread_local SyncTrace *syncTrace=nullptr;
+static bool rejectDirectory(const char *path, int flags) {
+    if (!(flags & O_DIRECTORY) || !(flags & O_NOFOLLOW)) return false;
+    const auto fault = faultSnapshot();
+    return fault.sync == SyncFailure::DirectoryOpen && QFile::decodeName(path) == QFileInfo(fault.target).absolutePath();
+}
+extern "C" int __real_open(const char *, int, ...);
+extern "C" int __real_open64(const char *, int, ...);
+extern "C" int __wrap_open(const char *path, int flags, ...) {
+    if (rejectDirectory(path, flags)) { errno = EACCES; return -1; }
+    va_list args;
+    va_start(args, flags);
+    const auto mode = (flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE ? va_arg(args, mode_t) : 0;
+    va_end(args);
+    return __real_open(path, flags, mode);
+}
+extern "C" int __wrap_open64(const char *path, int flags, ...) {
+    if (rejectDirectory(path, flags)) { errno = EACCES; return -1; }
+    va_list args;
+    va_start(args, flags);
+    const auto mode = (flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE ? va_arg(args, mode_t) : 0;
+    va_end(args);
+    return __real_open64(path, flags, mode);
+}
 extern "C" int __real_unlink(const char *path);
 extern "C" int __wrap_unlink(const char *path) {
-    if((cleanupFailure && QFile::decodeName(path)==syncStaged) || (!unlinkFailurePath.isEmpty() && QFile::decodeName(path)==unlinkFailurePath)) { errno=EACCES; return -1; }
+    const auto failurePath=faultSnapshot().unlinkPath;
+    if(!failurePath.isEmpty() && QFile::decodeName(path)==failurePath) { errno=EACCES; return -1; }
     return __real_unlink(path);
 }
 extern "C" int __real_rmdir(const char *path);
 extern "C" int __wrap_rmdir(const char *path) {
-    if(!rmdirFailurePath.isEmpty() && QFile::decodeName(path)==rmdirFailurePath) { errno=EACCES; return -1; }
+    const auto failurePath=faultSnapshot().rmdirPath;
+    if(!failurePath.isEmpty() && QFile::decodeName(path)==failurePath) { errno=EACCES; return -1; }
     return __real_rmdir(path);
 }
 extern "C" int __real_fsync(int fd);
 extern "C" int __wrap_fsync(int fd) {
+    const auto fault=faultSnapshot();
+    if (!syncTrace && fault.sync==SyncFailure::None && !fault.installGate) return __real_fsync(fd);
     struct stat info{};
     if(::fstat(fd,&info)!=0) return -1;
     const bool directory=S_ISDIR(info.st_mode);
-    syncCalls << (directory ? "directory" : "file");
-    if(directory && !syncTarget.isEmpty()) {
-        targetAtDirectorySync=Ota::read(syncTarget,100);
-        stagedAtDirectorySync=QFile::exists(syncStaged);
+    if (syncTrace) {
+        syncTrace->calls << (directory ? "directory" : "file");
+        if (directory) {
+            syncTrace->targetAtDirectorySync=Ota::read(syncTrace->target,100);
+            syncTrace->stagedAtDirectorySync=QFile::exists(syncTrace->staged);
+        }
     }
     struct stat destinationDir{};
-    const bool destinationSync=syncTarget.isEmpty() || (::stat(QFile::encodeName(QFileInfo(syncTarget).absolutePath()),&destinationDir)==0 &&
+    const bool destinationSync=fault.target.isEmpty() || (::stat(QFile::encodeName(QFileInfo(fault.target).absolutePath()),&destinationDir)==0 &&
         destinationDir.st_dev==info.st_dev && destinationDir.st_ino==info.st_ino);
-    const bool destinationFile=syncTarget.isEmpty() || QFileInfo(QFileInfo("/proc/self/fd/"+QString::number(fd)).symLinkTarget()).absolutePath()==QFileInfo(syncTarget).absolutePath();
-    if((directory && destinationSync && syncFailure==SyncFailure::Directory) || (!directory && destinationFile && syncFailure==SyncFailure::File)) {
+    const bool destinationFile=fault.target.isEmpty() || QFileInfo(QFileInfo("/proc/self/fd/"+QString::number(fd)).symLinkTarget()).absolutePath()==QFileInfo(fault.target).absolutePath();
+    if (!directory && destinationFile && fault.installGate) {
+        // The signed intent is durable, but QSaveFile has not replaced the old executable yet.
+        fault.installGate->entered.release();
+        if (!fault.installGate->resume.tryAcquire(1,10000)) { errno=ETIMEDOUT; return -1; }
+    }
+    if((directory && destinationSync && fault.sync==SyncFailure::Directory) || (!directory && destinationFile && fault.sync==SyncFailure::File)) {
         errno=EIO; return -1;
+    }
+    if (directory && destinationSync && fault.sync == SyncFailure::ReplaceName) {
+        if (__real_fsync(fd) != 0) return -1;
+        return ::rename(QFile::encodeName(fault.target + ".swap"), QFile::encodeName(fault.target));
     }
     return __real_fsync(fd);
 }
@@ -113,7 +183,58 @@ static QByteArray deflateData(const QByteArray &data,int flush=Z_FINISH) {
     check(rc==(flush==Z_FINISH ? Z_STREAM_END : Z_OK) && !z.avail_in && z.avail_out,"compress fixture");
     packed.resize(z.total_out); deflateEnd(&z); return packed;
 }
-static void cacheRegressions(Client &client,const QString &root) {
+static void closeDuringRequest(FileExecutor &executor,Client &client,const QString &root) {
+    QTcpServer stalled;
+    check(stalled.listen(QHostAddress::LocalHost,0),"listen for an unfinished update request");
+    bool aborted=false,notified=false;
+    {
+        int startups=0;
+        UpdateManager manager(executor,&client,root+"/request-shutdown",root+"/bookorbit.app");
+        check(waitUntil([&] { return manager.state()=="idle"; }),"shutdown request starts after recovery");
+        manager.setAutomatic(false);
+        QObject::connect(&manager,&UpdateManager::startupCommitted,&client,[&] {
+            ++startups;
+            client.startupRestoreSession();
+        });
+        manager.windowReady();
+        manager.windowReady();
+        check(startups==1,"window readiness starts session restoration only once");
+        UpdateManagerCheck::source(manager,QUrl("http://127.0.0.1:"+QString::number(stalled.serverPort())));
+        manager.check();
+        check(waitUntil([&] { return stalled.hasPendingConnections(); }) && manager.state()=="checking",
+              "interrupt an active HTTP request before its response");
+        auto *reply=UpdateManagerCheck::reply(manager);
+        check(reply && reply->isRunning(),"update reply is still active");
+        QObject::connect(reply,&QNetworkReply::finished,&client,[reply,&aborted] {
+            aborted=reply->error()==QNetworkReply::OperationCanceledError;
+        });
+        QObject::connect(&manager,&UpdateManager::changed,&client,[&] { notified=true; });
+    }
+    check(aborted && !notified,"shutdown aborts the reply without publishing an update failure");
+}
+
+static void closeOnDiagnosticFailure(const QString &base) {
+    FileExecutor executor;
+    Client client(executor, QUrl("https://example.test"), base, nullptr, false);
+    check(waitForLibrary(client) && client.setDiagnosticLogging(true), "enable update diagnostics before startup");
+    auto manager = std::make_unique<UpdateManager>(executor, &client, base, base + "/bookorbit.app");
+    check(waitUntil([&] { return manager->state() == "idle"; }), "wait for initial recovery before blocking the log");
+    const auto path = client.diagnosticLogPath();
+    check(QFile::remove(path) && QDir().mkdir(path), "block the log during window readiness");
+    int startups = 0;
+    QObject::connect(manager.get(), &UpdateManager::startupCommitted, &client, [&] { ++startups; });
+    QObject::connect(&client, &Client::settingsChanged, manager.get(), [&] {
+        if (!client.diagnosticError().isEmpty()) manager.reset();
+    });
+    manager->windowReady();
+    check(startups == 1 && manager && !client.diagnosticError().isEmpty() && waitUntil([&] { return !manager; }),
+          "a log error can close the manager only after the startup transition finishes");
+    check(QDir().rmdir(path), "restore access to the log");
+    client.logDiagnostic("storage.recovered");
+    check(client.diagnosticError().isEmpty() && Ota::read(path, 4096).contains("storage.recovered"),
+          "logging recovers after the update manager is gone");
+}
+static void cacheRegressions(FileExecutor &executor,Client &client,const QString &root) {
     QTcpServer server; check(server.listen(QHostAddress::LocalHost,0),"local update fixture listens");
     const auto endpoint=QUrl("http://127.0.0.1:"+QString::number(server.serverPort()));
     QJsonArray assets;
@@ -138,10 +259,9 @@ static void cacheRegressions(Client &client,const QString &root) {
         }
     });
     {
-        auto &executor=ClientWorkerCheck::executor(client);
         WorkerGate gate(executor,&client);
         check(waitUntil([&] { return gate.entered->load(); }),"hold startup recovery past the automatic-check timer");
-        UpdateManager delayed(&client,root+"/delayed-auto",root+"/bookorbit.app");
+        UpdateManager delayed(executor,&client,root+"/delayed-auto",root+"/bookorbit.app");
         UpdateManagerCheck::source(delayed,endpoint);
         const int before=requests.size();
         delayed.automaticCheck();
@@ -153,7 +273,7 @@ static void cacheRegressions(Client &client,const QString &root) {
     }
     QString error; const auto data=root+"/cache-regression";
     {
-        UpdateManager updater(&client,data,root+"/bookorbit.app");
+        UpdateManager updater(executor,&client,data,root+"/bookorbit.app");
         check(waitUntil([&] { return updater.state()!="recovering"; }),"cache test recovery settles");
         updater.setAutomatic(false); UpdateManagerCheck::source(updater,endpoint);
         updater.check(); check(waitUntil([&] { return updater.state()!="checking"; }) && updater.state()=="available","large release response passes through real HTTP handling");
@@ -174,7 +294,7 @@ static void cacheRegressions(Client &client,const QString &root) {
     }
     for(const auto &damage:{QByteArray("{"),QByteArray(128*1024+1,'x')}) {
         check(Ota::save(data+"/update/release-cache.json",damage,&error),"damage only the network cache");
-        UpdateManager restarted(&client,data,root+"/bookorbit.app");
+        UpdateManager restarted(executor,&client,data,root+"/bookorbit.app");
         check(!restarted.automatic() && waitUntil([&] { return restarted.state()!="recovering"; }),"automatic=false survives restart with invalid cache");
         UpdateManagerCheck::source(restarted,endpoint); status=200; response=QJsonDocument(release).toJson(QJsonDocument::Compact);
         restarted.check();
@@ -182,7 +302,7 @@ static void cacheRegressions(Client &client,const QString &root) {
     }
     check(QFile::remove(data+"/update/release-cache.json") && QDir().mkdir(data+"/update/release-cache.json"),"simulate cache persistence failure");
     {
-        UpdateManager restarted(&client,data,root+"/bookorbit.app");
+        UpdateManager restarted(executor,&client,data,root+"/bookorbit.app");
         check(waitUntil([&] { return restarted.state()!="recovering"; }),"unwritable cache recovery settles");
         UpdateManagerCheck::source(restarted,endpoint); restarted.check();
         check(waitUntil([&] { return restarted.state()!="checking"; }) && restarted.state()=="available" && !restarted.automatic(),"cache write failure does not fail the valid release or reset settings");
@@ -190,35 +310,216 @@ static void cacheRegressions(Client &client,const QString &root) {
     const auto legacy=root+"/legacy-update";
     check(QDir().mkpath(legacy+"/update") && Ota::saveJson(legacy+"/update/preferences.json",{{"automatic",false},{"source","https://api.github.com"},{"release",release},{"etag","\"legacy\""}},&error),"large legacy preferences fixture");
     {
-        UpdateManager migrated(&client,legacy,root+"/bookorbit.app");
+        UpdateManager migrated(executor,&client,legacy,root+"/bookorbit.app");
         check(!migrated.automatic() && QFileInfo(legacy+"/update/preferences.json").size()<100 && !Ota::read(legacy+"/update/release-cache.json",128*1024).isEmpty(),"legacy preferences larger than 64 KiB migrate without losing automatic=false");
     }
-    UpdateManager migratedAgain(&client,legacy,root+"/bookorbit.app");
+    UpdateManager migratedAgain(executor,&client,legacy,root+"/bookorbit.app");
     check(!migratedAgain.automatic(),"migrated preference survives another restart");
 }
 
+static auto signedAttempt(const QString &base,const QString &package,const QString &target,bool intent=false) {
+    QString error;
+    const auto directory=base+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
+    check(QDir().mkpath(directory),"create signed recovery matrix attempt");
+    Zip archive(package); const auto bytes=archive.read("release.json",65536);
+    QJsonObject manifest;
+    check(Ota::verifyManifest(bytes,archive.read("release.sig",64),&manifest,&error) &&
+        Ota::stageArchive(package,directory+"/bookorbit.next",manifest["version"].toString(),&manifest,&error) &&
+        Ota::save(directory+"/release.json",bytes,&error) && Ota::save(directory+"/release.sig",archive.read("release.sig",64),&error),
+        "persist independently signed recovery matrix package");
+    if (intent) check(Ota::saveJson(directory+"/install.json",{{"destination",target}},&error),"persist legacy installation intent");
+    return std::make_pair(directory,manifest);
+}
+
+static void closeDuringVerification(const QString &base,const QString &current,const QString &next,bool closeClient) {
+    const auto target=base+"/bookorbit.app";
+    const auto pending=base+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto abandoned=base+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
+    QString error;
+    std::unique_ptr<WorkerGate> gate;
+    {
+        FileExecutor executor;
+        Client client(executor,QUrl("https://example.test"),base,nullptr,false);
+        check(waitForLibrary(client) && Ota::save(target,"old version",&error),"shutdown verification fixture");
+        auto manager=std::make_unique<UpdateManager>(executor,&client,base,target);
+        check(waitUntil([&] { return manager->state()=="idle"; }),"verification fixture recovery complete");
+        gate=std::make_unique<WorkerGate>(executor,&client);
+        check(waitUntil([&] { return gate->entered->load(); }),"hold the shared worker before verification");
+        check(QDir().mkpath(pending) && QFile::copy(current,pending+"/archive.zip") &&
+              QDir().mkpath(abandoned) && Ota::save(abandoned+"/archive.zip","stale",&error),
+              "queue a signed archive beside an abandoned download");
+        signedAttempt(base,next,target);
+        UpdateManagerCheck::verify(*manager,pending);
+        const auto token=UpdateManagerCheck::task(*manager);
+        check(manager->state()=="verifying" && token && !fileCancelled(token),"verification waits on the client worker");
+        manager.reset();
+        check(fileCancelled(token) && !client.busy(),"destroying the manager cancels pending verification");
+        if (!closeClient) {
+            bool drained=false;
+            executor.submit(&client,[](const FileCancellation &) { return true; },[&](bool,bool) { drained=true; });
+            gate->open();
+            check(waitUntil([&] { return drained; }),"cancelled verification drains without the manager");
+        }
+        // Otherwise the executor must stop the occupied worker without another GUI event.
+    }
+    check(!QFile::exists(pending+"/bookorbit.next") && QFile::exists(abandoned+"/archive.zip"),
+          "manager destruction never starts a scan or publishes a cancelled package");
+    FileExecutor executor;
+    Client client(executor,QUrl("https://example.test"),base,nullptr,false);
+    UpdateManager restarted(executor,&client,base,target);
+    check(waitUntil([&] { return restarted.state()!="recovering"; }) && restarted.state()=="ready" &&
+          !QFile::exists(abandoned) && !QFile::exists(pending) && Ota::read(target,100)=="old version",
+          "only startup removes abandoned downloads and restores the verified newer version");
+}
+
+static void stopAfterVerification(const QString &base, const QString &package, bool cancel) {
+    const auto target = base + "/bookorbit.app";
+    const auto directory = base + "/update/attempt-" + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const auto metadata = QJsonDocument::fromJson(Zip(package).read("release.json", 65536)).object();
+    FileExecutor executor;
+    Client client(executor, QUrl("https://example.test"), base, nullptr, false);
+    {
+        UpdateManager manager(executor, &client, base, target);
+        check(waitUntil([&] { return manager.state() == "idle"; }) &&
+              QDir().mkpath(directory) && QFile::copy(package, directory + "/archive.zip"),
+              "start verifying a newer signed update");
+        UpdateManagerCheck::verify(manager, directory, metadata["version"].toString());
+        // Wait for the worker without delivering the result to the manager.
+        const auto verified = std::make_shared<QSemaphore>();
+        executor.submit(&client, [verified](const FileCancellation &) {
+            verified->release();
+            return true;
+        }, [](bool, bool) {});
+        check(verified->tryAcquire(1, 5000) && manager.state() == "verifying" &&
+              QFile::exists(directory + "/release.sig"), "signed package is durable before GUI delivery");
+        if (cancel) manager.cancel();
+    }
+    UpdateManager restarted(executor, &client, base, target);
+    check(waitUntil([&] { return restarted.state() != "recovering"; }) &&
+          (cancel ? restarted.state() == "idle" && !QFile::exists(directory)
+                  : restarted.state() == "ready" && QFile::exists(directory + "/bookorbit.next")),
+          cancel ? "explicit cancellation discards a completed verification before delivery"
+                 : "manager shutdown preserves a completed verification before delivery");
+}
+
+static void exitBeforeInstall(const QString &base, const QString &package) {
+    const auto target = base + "/bookorbit.app";
+    const auto [directory, manifest] = signedAttempt(base, package, target);
+    std::unique_ptr<WorkerGate> gate;
+    {
+        FileExecutor executor;
+        Client client(executor, QUrl("https://example.test"), base, nullptr, false);
+        UpdateManager manager(executor, &client, base, target);
+        check(waitForLibrary(client) && waitUntil([&] { return manager.state() == "ready"; }),
+              "prepare a queued installation");
+        gate = std::make_unique<WorkerGate>(executor, &client);
+        check(waitUntil([&] { return gate->entered->load(); }) &&
+              UpdateManagerCheck::installRecovered(manager) && client.busy(),
+              "installation is queued behind a running file task");
+    }
+    check(!QFile::exists(target) && !QFile::exists(directory + "/install.json") &&
+          Ota::hashFile(directory + "/bookorbit.next") == manifest["sha256"].toString(),
+          "application exit leaves an unstarted installation prepared");
+}
+
+#ifdef BOOKORBIT_FSYNC_CHECK
+enum class InstallShutdown { Manager, Application, OnUnlock };
+
+static void closeDuringInstall(const QString &base,const QString &next,InstallShutdown when,bool cleanupPending) {
+    const auto target=base+"/applications/bookorbit.app";
+    QString error;
+    check(QDir().mkpath(base+"/applications") && Ota::save(target,"old version",&error),"shutdown install fixture");
+    const auto [directory,manifest]=signedAttempt(base,next,target);
+    const auto gate=std::make_shared<InstallGate>();
+    {
+        FileExecutor executor;
+        Client client(executor,QUrl("https://example.test"),base,nullptr,false);
+        auto manager=std::make_unique<UpdateManager>(executor,&client,base,target);
+        check(waitForLibrary(client) && waitUntil([&] { return manager->state()=="ready"; }),
+              "restore the signed update before interrupting installation");
+        setFault({.sync=cleanupPending ? SyncFailure::None : SyncFailure::Directory,.target=target,
+                  .unlinkPath=cleanupPending ? directory+"/release.sig" : QString{},.installGate=gate});
+        check(UpdateManagerCheck::installRecovered(*manager) && gate->entered.tryAcquire(1,5000) &&
+              manager->state()=="installing" && client.busy() && Ota::read(target,100)=="old version",
+              "pause installation between durable intent and atomic replacement");
+        check(!client.setDiagnosticLogging(true) && !client.diagnosticLogging() && client.busy() &&
+              !client.prepareUpdate(), "changing settings cannot release an installation lock");
+        if (when==InstallShutdown::OnUnlock) {
+            QObject::connect(&client,&Client::operationChanged,manager.get(),[&] {
+                if (!client.busy()) manager.reset();
+            });
+        } else {
+            manager.reset();
+            check(client.busy() && !client.prepareUpdate(),"destroying the manager keeps the active installation locked");
+        }
+        if (when==InstallShutdown::Application) {
+            // No GUI callbacks can be required to complete the replacement or join the worker.
+            QObject::connect(&client,&QObject::destroyed,[gate] { gate->resume.release(); });
+        } else {
+            gate->resume.release();
+            check(waitUntil([&] { return !client.busy(); }) && !manager && client.prepareUpdate(),
+                  when==InstallShutdown::OnUnlock ? "the unlock signal may synchronously destroy the update manager" :
+                  "the surviving client accepts work when installation finishes without the manager");
+            client.cancelUpdate();
+        }
+    }
+    setFault();
+    const auto installed=fileStamp(target);
+    const auto receipt=QJsonDocument::fromJson(Ota::read(directory+"/install.json",128*1024)).object();
+    check(installed.valid && Ota::hashFile(target)==manifest["sha256"].toString() &&
+          receipt["destination"]==target && !receipt["manifest"].toString().isEmpty() && !receipt["signature"].toString().isEmpty() &&
+          QFile::exists(directory+"/bookorbit.next")==(!cleanupPending) && QFile::exists(directory+"/release.json")==(!cleanupPending),
+          "shutdown preserves the signed receipt and the actual replacement outcome");
+    if (!cleanupPending && when == InstallShutdown::Manager) {
+        for (auto failure : {SyncFailure::DirectoryOpen, SyncFailure::Directory}) {
+            setFault({.sync = failure, .target = target});
+            const auto outcome = Ota::finishInstall(directory + "/bookorbit.next", target, manifest);
+            setFault();
+            const auto operation = failure == SyncFailure::DirectoryOpen ? "install.open_directory:" : "install.sync_directory:";
+            check(outcome.state == Ota::InstallState::ReplacedUnconfirmed && outcome.detail.startsWith(operation) &&
+                  fileStamp(target) == installed && Ota::hashFile(directory + "/bookorbit.next") == manifest["sha256"].toString() &&
+                  QJsonDocument::fromJson(Ota::read(directory + "/install.json", 128*1024)).object() == receipt,
+                  "directory open and sync failures keep the signed receipt and staged update for a restart");
+        }
+    }
+    FileExecutor executor;
+    Client client(executor,QUrl("https://example.test"),base,nullptr,false);
+    UpdateManager restarted(executor,&client,base,target);
+    check(waitForLibrary(client) && waitUntil([&] { return restarted.state()!="recovering"; }) &&
+          restarted.state()=="unconfirmed" && restarted.availableVersion()==manifest["version"].toString(),
+          "restart recovers the replaced executable even after partial metadata cleanup");
+    check(UpdateManagerCheck::installRecovered(restarted) && waitUntil([&] { return restarted.state()=="installed"; }) &&
+          !client.busy() && !QFile::exists(directory) && fileStamp(target)==installed,
+          "confirmation removes the attempt without replacing the executable a second time");
+}
+#endif
+
 static void recoveryMatrix(const QString &root,const QString &current,const QString &next,const QString &old,const QString &newest) {
     QString error;
-    auto attempt=[&](const QString &base,const QString &package,const QString &target,bool intent=false) {
-        const auto directory=base+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
-        check(QDir().mkpath(directory),"create signed recovery matrix attempt");
-        Zip archive(package); const auto bytes=archive.read("release.json",65536);
-        QJsonObject manifest;
-        check(Ota::verifyManifest(bytes,archive.read("release.sig",64),&manifest,&error) &&
-            Ota::stageArchive(package,directory+"/bookorbit.next",manifest["version"].toString(),&manifest,&error) &&
-            Ota::save(directory+"/release.json",bytes,&error) && Ota::save(directory+"/release.sig",archive.read("release.sig",64),&error),
-            "persist independently signed recovery matrix package");
-        if (intent) check(Ota::saveJson(directory+"/install.json",{{"destination",target}},&error),"persist legacy installation intent");
-        return std::make_pair(directory,manifest);
-    };
+    stopAfterVerification(root+"/close-after-verification",next,false);
+    stopAfterVerification(root+"/cancel-after-verification",next,true);
+    exitBeforeInstall(root+"/exit-before-install",next);
+    for (bool closeClient:{false,true}) {
+        const auto base=root+(closeClient ? "/shutdown-application" : "/shutdown-manager");
+        closeDuringVerification(base+"-verify",current,next,closeClient);
+#ifdef BOOKORBIT_FSYNC_CHECK
+        const auto when=closeClient ? InstallShutdown::Application : InstallShutdown::Manager;
+        closeDuringInstall(base+"-sync",next,when,false);
+        closeDuringInstall(base+"-cleanup",next,when,true);
+#endif
+    }
+#ifdef BOOKORBIT_FSYNC_CHECK
+    closeDuringInstall(root+"/shutdown-on-unlock",next,InstallShutdown::OnUnlock,false);
+#endif
     {
         const auto base=root+"/matrix-versions",target=base+"/bookorbit.app";
-        Client subject(QUrl("https://example.test"),base,nullptr,false); check(waitForLibrary(subject),"registry snapshot loaded");
+        FileExecutor executor;
+        Client subject(executor,QUrl("https://example.test"),base,nullptr,false); check(waitForLibrary(subject),"registry snapshot loaded");
         check(Ota::save(target,Zip(current).read("bookorbit.app",Ota::maxClient),&error),"installed current executable fixture");
-        const auto proof=attempt(base,current,target),stale=attempt(base,old,target),lower=attempt(base,next,target),higher=attempt(base,newest,target);
+        const auto proof=signedAttempt(base,current,target),stale=signedAttempt(base,old,target),lower=signedAttempt(base,next,target),higher=signedAttempt(base,newest,target);
         const auto incomplete=base+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
         check(QDir().mkpath(incomplete) && Ota::save(incomplete+"/bookorbit.next","unverified executable",&error),"interruption after staging but before signed metadata");
-        UpdateManager manager(&subject,base,target);
+        UpdateManager manager(executor,&subject,base,target);
         check(waitUntil([&] { return manager.state()!="recovering"; }) && manager.state()=="ready" &&
             manager.availableVersion()==higher.second["version"].toString(),"highest verified version wins independently of directory names");
         check(!QFile::exists(stale.first) && !QFile::exists(incomplete) && !QFile::exists(lower.first) && !QFile::exists(proof.first) && QFile::exists(higher.first+"/bookorbit.next"),
@@ -226,26 +527,29 @@ static void recoveryMatrix(const QString &root,const QString &current,const QStr
     }
     {
         const auto base=root+"/matrix-usb",target=base+"/bookorbit.app";
-        Client subject(QUrl("https://example.test"),base,nullptr,false); check(waitForLibrary(subject),"registry snapshot loaded");
+        FileExecutor executor;
+        Client subject(executor,QUrl("https://example.test"),base,nullptr,false); check(waitForLibrary(subject),"registry snapshot loaded");
         check(Ota::save(target,Zip(newest).read("bookorbit.app",Ota::maxClient),&error),"USB installed a newer signed executable");
-        const auto proof=attempt(base,newest,target),obsolete=attempt(base,next,target,true);
-        UpdateManager manager(&subject,base,target);
+        const auto proof=signedAttempt(base,newest,target),obsolete=signedAttempt(base,next,target,true);
+        UpdateManager manager(executor,&subject,base,target);
         check(waitUntil([&] { return manager.state()!="recovering"; }) && manager.state()=="idle" && !QFile::exists(obsolete.first) && !QFile::exists(proof.first),
             "a newer confirmed USB installation retires older signed attempts and installation intents");
     }
     {
         const auto base=root+"/matrix-priority",target=base+"/bookorbit.app";
-        Client subject(QUrl("https://example.test"),base,nullptr,false); check(waitForLibrary(subject),"registry snapshot loaded");
+        FileExecutor executor;
+        Client subject(executor,QUrl("https://example.test"),base,nullptr,false); check(waitForLibrary(subject),"registry snapshot loaded");
         check(Ota::save(target,Zip(current).read("bookorbit.app",Ota::maxClient),&error),"unconfirmed current installation fixture");
-        const auto future=attempt(base,newest,target),installed=attempt(base,current,target,true);
-        UpdateManager manager(&subject,base,target);
+        const auto future=signedAttempt(base,newest,target),installed=signedAttempt(base,current,target,true);
+        UpdateManager manager(executor,&subject,base,target);
         check(waitUntil([&] { return manager.state()!="recovering"; }) && manager.state()=="unconfirmed" &&
             manager.availableVersion()==installed.second["version"].toString() && QFile::exists(future.first+"/bookorbit.next"),
             "confirmation takes priority over a newer ready package and retains both recovery copies");
     }
     for (bool byteLimit:{false,true}) {
         const auto base=root+(byteLimit ? "/matrix-bytes" : "/matrix-count"),target=base+"/bookorbit.app";
-        Client subject(QUrl("https://example.test"),base,nullptr,false); check(waitForLibrary(subject),"registry snapshot loaded");
+        FileExecutor executor;
+        Client subject(executor,QUrl("https://example.test"),base,nullptr,false); check(waitForLibrary(subject),"registry snapshot loaded");
         check(Ota::save(target,"unknown installed executable",&error),"unverifiable destination fixture");
         QStringList retained;
         for (int i=0;i<(byteLimit ? 1 : 2);++i) {
@@ -255,7 +559,7 @@ static void recoveryMatrix(const QString &root,const QString &current,const QStr
             QFile staged(directory+"/bookorbit.next"); check(staged.open(QIODevice::WriteOnly) && staged.resize(byteLimit ? 33*1024*1024 : 52),"bounded sparse recovery fixture");
             retained.append(directory);
         }
-        UpdateManager manager(&subject,base,target);
+        UpdateManager manager(executor,&subject,base,target);
         check(waitUntil([&] { return manager.state()!="recovering"; }),"protected recovery inventory completes");
         UpdateManagerCheck::ui(manager,"available"); manager.download();
         check(waitUntil([&] { return manager.state()!="verifying"; }) && manager.state()=="error" && manager.message().contains("blocked"),
@@ -279,8 +583,29 @@ int main(int argc,char **argv) {
         check(Ota::install(root+"/release.next",root+"/release.app",release).state==Ota::InstallState::Complete,"signed release installs into isolated storage");
         check(Ota::hashFile(root+"/release.app")==release["sha256"].toString(),"installed release matches signed checksum");
         Zip zip(path);
-        auto signature=zip.read("release.sig",64); signature[0]^=1;
-        check(!Ota::verifyManifest(zip.read("release.json",65536),signature,&release,&error),"modified release signature rejected");
+        const auto signature = zip.read("release.sig", 64);
+        const auto metadata = zip.read("release.json", 65536);
+        auto damaged = signature;
+        damaged[0] ^= 1;
+        check(!Ota::verifyManifest(metadata, damaged, &release, &error), "modified release signature rejected");
+#ifdef BOOKORBIT_TEST_HTTP
+        // Recovery can try the release manifest and a fallback receipt. Measure
+        // the seven symbol lookups separately from the entire verification.
+        constexpr int rounds = 128;
+        Ota::manifestLookupNs = 0;
+        QElapsedTimer timer;
+        timer.start();
+        bool valid = true;
+        for (int i = 0; i < rounds; ++i) {
+            valid &= Ota::verifyManifest(metadata, signature, &release, &error);
+            valid &= !Ota::verifyManifest(metadata, damaged, &release, &error);
+        }
+        const auto elapsed = timer.nsecsElapsed();
+        check(valid, "repeated verification accepts signed metadata and rejects changed signatures");
+        std::printf("MEASURE: ota_verify calls=%d lookup_ns=%lld total_ns=%lld lookup_percent=%.3f\n",
+                    rounds * 2, static_cast<long long>(Ota::manifestLookupNs), static_cast<long long>(elapsed),
+                    100.0 * Ota::manifestLookupNs / qMax<qint64>(1, elapsed));
+#endif
     }
     check(Ota::newer("1.10.0","1.9.0") && !Ota::newer("1.0.0","1.0.0") && !Ota::newer("1.0.0","2.0.0"),"numeric version ordering");
     for(const auto *v:{"v1.0.0","1.0","01.0.0","1.0.0-rc.1","1.0.0\n","9999999.0.0"}) check(!Ota::validVersion(v),"reject invalid version");
@@ -334,13 +659,26 @@ int main(int argc,char **argv) {
     auto corrupted=record; corrupted["sha256"]=QString(64,'0');
     check(Ota::install(staged,target,corrupted).state==Ota::InstallState::FailedBeforeReplace && Ota::read(target,100)=="old version","recheck before replacement preserves old executable on corruption");
 #ifdef BOOKORBIT_FSYNC_CHECK
-    syncCalls.clear(); syncFailure=SyncFailure::File;
-    check(Ota::install(staged,target,record).state==Ota::InstallState::FailedBeforeReplace && Ota::read(target,100)=="old version" && QFile::exists(staged),"file fsync failure preserves installed and staged executables");
-    check(syncCalls==QStringList{"file"},"failed file sync never advances to directory sync");
-    syncCalls.clear(); syncFailure=SyncFailure::Directory; syncTarget=target; syncStaged=staged;
-    check(Ota::install(staged,target,record).state==Ota::InstallState::ReplacedUnconfirmed && Ota::read(target,100)==executable && QFile::exists(staged),"directory fsync failure reports unconfirmed replacement and retains staged executable");
-    check(syncCalls==QStringList{"file","directory"} && targetAtDirectorySync==executable && stagedAtDirectorySync,"sync directory after replacement and before staged cleanup");
-    syncFailure=SyncFailure::None; syncTarget.clear();
+    {
+        SyncTrace trace;
+        trace.target=target; trace.staged=staged;
+        syncTrace=&trace;
+        setFault({.sync=SyncFailure::File});
+        check(Ota::install(staged,target,record).state==Ota::InstallState::FailedBeforeReplace && Ota::read(target,100)=="old version" && QFile::exists(staged),"file fsync failure preserves installed and staged executables");
+        check(trace.calls==QStringList{"file"},"failed file sync never advances to directory sync");
+        trace.calls.clear(); setFault({.sync=SyncFailure::Directory,.target=target});
+        check(Ota::install(staged,target,record).state==Ota::InstallState::ReplacedUnconfirmed && Ota::read(target,100)==executable && QFile::exists(staged),"directory fsync failure reports unconfirmed replacement and retains staged executable");
+        check(trace.calls==QStringList{"file","directory"} && trace.targetAtDirectorySync==executable && trace.stagedAtDirectorySync,"sync directory after replacement and before staged cleanup");
+        syncTrace=nullptr; setFault();
+        const auto installed = fileStamp(target);
+        check(QFile::copy(target, target + ".swap"), "prepare the same bytes under a different inode");
+        setFault({.sync = SyncFailure::ReplaceName, .target = target});
+        const auto outcome = Ota::finishInstall(staged, target, record);
+        setFault();
+        check(outcome.state == Ota::InstallState::ReplacedUnconfirmed && QFile::exists(staged) &&
+              fileStamp(target) != installed && Ota::read(target, 100) == executable,
+              "changing the installed name at directory sync prevents staging cleanup");
+    }
     check(Ota::save(target,"old version",&error),"restore atomic replacement fixture");
 #endif
     QFile running(target); check(running.open(QIODevice::ReadOnly),"hold running inode open");
@@ -357,15 +695,16 @@ int main(int argc,char **argv) {
     check(Ota::isRunningExecutable(QCoreApplication::applicationFilePath()),"running executable confirmed through procfs");
 #endif
     check(!Ota::isRunningExecutable(target) && !Ota::isRunningExecutable(root+"/link") && !Ota::isRunningExecutable({}),"unrelated, symlink and missing executable paths rejected");
-    Client client(QUrl("https://example.test"),root,nullptr,false); check(waitForLibrary(client),"registry snapshot loaded");
+    FileExecutor executor;
+    Client client(executor,QUrl("https://example.test"),root,nullptr,false); check(waitForLibrary(client),"registry snapshot loaded");
     check(client.prepareUpdate() && client.busy(),"installation locks client operations");
     client.cancelUpdate(); check(!client.busy(),"cancel releases installation lock");
     const auto abandoned=root+"/update/attempt-01234567-89ab-4cde-8abc-0123456789ab",unknown=root+"/update/attempt-foreign";
     check(QDir().mkpath(abandoned) && QDir().mkpath(unknown) && Ota::save(abandoned+"/archive.zip","owned stale file",&error) &&
           Ota::save(unknown+"/archive.zip","unrelated file",&error),"create owned and unknown update directories");
-    UpdateManager updater(&client,root,target);
+    UpdateManager updater(executor,&client,root,target);
     bool cleanupDone=false;
-    ClientWorkerCheck::executor(client).submit(&app,[](const FileCancellation &) { return true; },[&](bool,bool) { cleanupDone=true; });
+    executor.submit(&app,[](const FileCancellation &) { return true; },[&](bool,bool) { cleanupDone=true; });
     check(waitUntil([&] { return cleanupDone; }) && !QFile::exists(abandoned+"/archive.zip") && Ota::read(unknown+"/archive.zip",100)=="unrelated file",
           "startup cleanup removes owned UUID attempts and preserves unknown directories");
 #ifdef BOOKORBIT_FSYNC_CHECK
@@ -373,14 +712,14 @@ int main(int argc,char **argv) {
                           Ota::InstallState::InstalledCleanupPending,Ota::InstallState::Complete}) {
         const auto directory=root+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
         check(QDir().mkpath(directory) && Ota::save(directory+"/bookorbit.next",executable,&error) && Ota::save(target,"old version",&error),"manager install fixture");
-        syncTarget=target; syncStaged=directory+"/bookorbit.next";
-        syncFailure=state==Ota::InstallState::FailedBeforeReplace ? SyncFailure::File :
+        const auto syncStaged=directory+"/bookorbit.next";
+        const auto fault=state==Ota::InstallState::FailedBeforeReplace ? SyncFailure::File :
                     state==Ota::InstallState::ReplacedUnconfirmed ? SyncFailure::Directory : SyncFailure::None;
-        cleanupFailure=state==Ota::InstallState::InstalledCleanupPending;
+        setFault({.sync=fault,.target=target,.unlinkPath=state==Ota::InstallState::InstalledCleanupPending ? syncStaged : QString{}});
         {
-            UpdateManager manager(&client,root,target);
+            UpdateManager manager(executor,&client,root,target);
             bool drained=false;
-            ClientWorkerCheck::executor(client).submit(&app,[](const FileCancellation &) { return true; },[&](bool,bool) { drained=true; });
+            executor.submit(&app,[](const FileCancellation &) { return true; },[&](bool,bool) { drained=true; });
             check(waitUntil([&] { return drained; }),"manager recovery settles");
             UpdateManagerCheck::install(manager,directory,record);
             check(waitUntil([&] { return manager.state()!="installing"; }),"real installer result reaches manager");
@@ -392,7 +731,7 @@ int main(int argc,char **argv) {
                 check(QFile::exists(directory+"/install.json"),"application fsync failure is tested after the intent was durably written");
             check(Ota::read(target,100)==(state==Ota::InstallState::FailedBeforeReplace ? QByteArray("old version") : executable),"manager preserves actual replacement outcome");
             check(QFile::exists(syncStaged)==(state!=Ota::InstallState::Complete),"manager never discards staged executable on an incomplete install");
-            syncFailure=SyncFailure::None; cleanupFailure=false;
+            setFault();
             if(state==Ota::InstallState::ReplacedUnconfirmed || state==Ota::InstallState::InstalledCleanupPending) {
                 if(state==Ota::InstallState::ReplacedUnconfirmed) {
                     check(Ota::save(target,"unexpected executable",&error),"change destination before confirmation");
@@ -405,31 +744,30 @@ int main(int argc,char **argv) {
             }
         }
         bool drained=false;
-        ClientWorkerCheck::executor(client).submit(&app,[](const FileCancellation &) { return true; },[&](bool,bool) { drained=true; });
-        check(waitUntil([&] { return drained; }),"destructor cleanup settles");
+        executor.submit(&app,[](const FileCancellation &) { return true; },[&](bool,bool) { drained=true; });
+        check(waitUntil([&] { return drained; }),"worker drains after manager destruction");
         if(state==Ota::InstallState::FailedBeforeReplace) {
             // A failed replacement must remain protected after destruction.
             check(QFile::exists(syncStaged),"failed-before-replace attempt survives manager destruction");
         }
     }
-    syncTarget.clear(); syncStaged.clear();
     for(const bool confirm:{false,true}) {
         const auto directory=root+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
         const auto installed=confirm ? executable : QByteArray("old version");
         check(QDir().mkpath(directory) && Ota::save(directory+"/bookorbit.next",executable,&error) &&
               Ota::save(directory+"/release.json","test metadata",&error) && Ota::save(target,installed,&error),"intent persistence failure fixture");
         {
-            UpdateManager manager(&client,root,target);
+            UpdateManager manager(executor,&client,root,target);
             check(waitUntil([&] { return manager.state()!="recovering"; }),"intent failure recovery settles");
-            syncTarget=directory+"/install.json"; syncFailure=SyncFailure::File;
+            setFault({.sync=SyncFailure::File,.target=directory+"/install.json"});
             UpdateManagerCheck::install(manager,directory,record,confirm);
             check(waitUntil([&] { return manager.state()!="installing"; }) && manager.state()==(confirm ? "unconfirmed" : "ready") &&
                   !client.busy() && Ota::read(target,100)==installed && QFile::exists(directory+"/bookorbit.next"),
                   "intent persistence failure keeps the correct stage and both executable copies");
-            syncFailure=SyncFailure::None; syncTarget.clear();
+            setFault();
         }
         bool drained=false;
-        ClientWorkerCheck::executor(client).submit(&app,[](const FileCancellation &) { return true; },[&](bool,bool) { drained=true; });
+        executor.submit(&app,[](const FileCancellation &) { return true; },[&](bool,bool) { drained=true; });
         check(waitUntil([&] { return drained; }) && QFile::exists(directory+"/bookorbit.next"),"intent failure remains non-destructive after manager destruction");
     }
 #endif
@@ -442,21 +780,20 @@ int main(int argc,char **argv) {
               Ota::save(directory+"/release.sig",archive.read("release.sig",64),&error),"persist test-signed recovery metadata");
 #ifdef BOOKORBIT_FSYNC_CHECK
         {
-            UpdateManager manager(&client,root,target);
+            UpdateManager manager(executor,&client,root,target);
             check(waitUntil([&] { return manager.state()!="recovering"; }),"recovery discovery completes");
-            syncTarget=target; syncStaged=directory+"/bookorbit.next"; syncFailure=SyncFailure::Directory;
+            setFault({.sync=SyncFailure::Directory,.target=target});
             UpdateManagerCheck::install(manager,directory,release);
             check(waitUntil([&] { return manager.state()=="unconfirmed"; }),"signed package reaches unconfirmed replacement");
-            syncFailure=SyncFailure::None;
+            setFault();
         }
         check(Ota::saveJson(directory+"/install.json",{{"destination",target}},&error),"legacy destination-only installation intent");
         {
-            UpdateManager restarted(&client,root,target);
+            UpdateManager restarted(executor,&client,root,target);
             check(waitUntil([&] { return restarted.state()!="recovering"; }) && restarted.state()=="unconfirmed" && QFile::exists(directory+"/bookorbit.next"),"startup retains and re-verifies signed unconfirmed legacy installation");
             UpdateManagerCheck::install(restarted,directory,release,true);
             check(waitUntil([&] { return restarted.state()=="installed"; }) && !QFile::exists(directory),"restart confirmation cleans only a confirmed installation");
         }
-        syncTarget.clear(); syncStaged.clear();
         for(const auto *failure:{"unknown","release.json","release.sig","install.json","directory"}) {
             const auto retry=root+"/update/attempt-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
             check(QDir().mkpath(retry) && Ota::stageArchive(QString::fromLocal8Bit(argv[1]),retry+"/bookorbit.next",Ota::version(),&release,&error) &&
@@ -464,23 +801,23 @@ int main(int argc,char **argv) {
                   "signed metadata cleanup fixture");
             check(Ota::save(target,"old version",&error),"prepare a destination that still needs replacement");
             if(QString(failure)=="unknown") check(Ota::save(retry+"/unknown.txt","keep",&error),"unknown content prevents directory cleanup");
-            else if(QString(failure)=="directory") rmdirFailurePath=retry;
-            else unlinkFailurePath=retry+"/"+failure;
+            else if(QString(failure)=="directory") setFault({.rmdirPath=retry});
+            else setFault({.unlinkPath=retry+"/"+failure});
             {
-                UpdateManager manager(&client,root,target);
+                UpdateManager manager(executor,&client,root,target);
                 check(waitUntil([&] { return manager.state()!="recovering"; }),"metadata cleanup recovery settles");
                 UpdateManagerCheck::install(manager,retry,release);
                 check(waitUntil([&] { return manager.state()!="installing"; }) && manager.state()=="cleanup_pending" &&
                       !QFile::exists(retry+"/bookorbit.next") && Ota::hashFile(target)==release["sha256"].toString(),
                       "metadata cleanup error retains the confirmed installed application");
             }
-            unlinkFailurePath.clear(); rmdirFailurePath.clear();
+            setFault();
             if(QString(failure)=="unknown") {
                 const auto receipt=QJsonDocument::fromJson(Ota::read(retry+"/install.json",128*1024)).object();
                 auto damaged=receipt; damaged["signature"]=QString::fromLatin1(QByteArray(64,0).toBase64());
                 check(Ota::saveJson(retry+"/install.json",damaged,&error),"tampered fallback receipt fixture");
                 {
-                    UpdateManager rejected(&client,root,target);
+                    UpdateManager rejected(executor,&client,root,target);
                     check(waitUntil([&] { return rejected.state()!="recovering"; }) && rejected.state()=="idle" &&
                           Ota::hashFile(target)==release["sha256"].toString() && QFile::exists(retry+"/install.json") &&
                           Ota::read(retry+"/unknown.txt",100)=="keep","invalid receipt signature never authorizes cleanup or loses data");
@@ -488,7 +825,7 @@ int main(int argc,char **argv) {
                 check(Ota::saveJson(retry+"/install.json",receipt,&error),"restore the original signed receipt");
             }
             {
-                UpdateManager restarted(&client,root,target);
+                UpdateManager restarted(executor,&client,root,target);
                 check(waitUntil([&] { return restarted.state()!="recovering"; }) && restarted.state()=="unconfirmed",
                       "partial metadata cleanup remains recoverable after restart");
                 if(QString(failure)=="unknown") {
@@ -509,7 +846,6 @@ int main(int argc,char **argv) {
         return directory;
     };
     {
-        auto &executor=ClientWorkerCheck::executor(client);
         WorkerGate gate(executor,&app);
         check(waitUntil([&] { return gate.entered->load(); }),"hold OTA worker");
         const auto old=attempt("cancelled"); UpdateManagerCheck::verify(updater,old);
@@ -526,7 +862,6 @@ int main(int argc,char **argv) {
         check(updater.state()==(argc>=2 ? "ready" : "error"),"only the current verified signed package becomes ready");
     }
     {
-        auto &executor=ClientWorkerCheck::executor(client);
         WorkerGate gate(executor,&app);
         check(waitUntil([&] { return gate.entered->load(); }),"hold timed-out verification");
         const auto expired=attempt("timeout"); UpdateManagerCheck::verify(updater,expired);
@@ -537,7 +872,9 @@ int main(int argc,char **argv) {
                            "late verification after timeout never publishes ready and removes its own files");
     }
     if (argc>=5) recoveryMatrix(root,QString::fromLocal8Bit(argv[1]),QString::fromLocal8Bit(argv[2]),QString::fromLocal8Bit(argv[3]),QString::fromLocal8Bit(argv[4]));
-    cacheRegressions(client,root);
+    closeDuringRequest(executor,client,root);
+    closeOnDiagnosticFailure(root + "/diagnostic-shutdown");
+    cacheRegressions(executor,client,root);
     check(!updateDeviceError().isEmpty(),"real desktop backend disallows PocketBook installation");
     check(QDir().mkpath(root+"/update") && Ota::save(root+"/update/bookorbit.next",executable,&error),"verified PocketBook executable staged for desktop guard");
     UpdateManagerCheck::ready(updater,record);
@@ -553,7 +890,8 @@ int main(int argc,char **argv) {
         engine.rootContext()->setContextProperty("screenHeight",800);
         engine.load(QUrl("qrc:/Main.qml"));
         check(!engine.rootObjects().isEmpty(),"production QML loaded for desktop install guard");
-        auto *window=engine.rootObjects().first(); window->setProperty("settings",true);
+        auto *window=engine.rootObjects().first();
+        check(QMetaObject::invokeMethod(window,"editConnection"),"open OTA settings");
         auto *button=window->findChild<QObject*>("installUpdateButton");
         check(button && !button->property("visible").toBool(),"install action hidden for ready package on desktop");
         UpdateManagerCheck::ui(updater,"available");

@@ -18,22 +18,21 @@ struct FileCancellationScope {
     ~FileCancellationScope() { activeFileCancellation=previous; }
 };
 
+class ProgressCacheScope;
+
 class FileExecutor : public QObject {
     QThread thread;
     QObject *worker = new QObject;
+    std::unique_ptr<ProgressCacheScope> caches;
     std::vector<std::weak_ptr<std::atomic_bool>> tasks;
+    bool stopping = false;
 public:
-    FileExecutor() {
-        worker->moveToThread(&thread);
-        connect(&thread,&QThread::finished,worker,&QObject::deleteLater);
-        thread.start();
-    }
-    ~FileExecutor() override {
-        for (const auto &task:tasks) if (auto cancel=task.lock()) cancel->store(true);
-        thread.quit(); thread.wait();
-    }
+    FileExecutor();
+    ~FileExecutor() override;
+    void stop();
     template<class Work,class Done>
     FileCancellation submit(QObject *context,Work work,Done done) {
+        if (stopping) return {};
         auto cancel=std::make_shared<std::atomic_bool>(false);
         std::erase_if(tasks,[](const auto &task) { return task.expired(); });
         tasks.push_back(cancel);
@@ -48,9 +47,9 @@ public:
             FileCancellationScope scope(cancel);
             auto result=work(cancel);
             // The executor outlives its worker, including during shutdown.
-            QMetaObject::invokeMethod(this,[delivery,cancel,result=std::move(result)]() mutable {
+            QMetaObject::invokeMethod(this,[this,delivery,cancel,result=std::move(result)]() mutable {
                 if (!delivery) return;
-                if (delivery->receiver) delivery->done(std::move(result),fileCancelled(cancel));
+                if (!stopping && delivery->receiver) delivery->done(std::move(result),fileCancelled(cancel));
                 delete delivery.data();
             },Qt::QueuedConnection);
         },Qt::QueuedConnection);

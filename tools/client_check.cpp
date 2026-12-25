@@ -3,6 +3,7 @@
 #include "device.h"
 #include "progress.h"
 #include "check_wait.h"
+#include "worker_gate.h"
 #include <QCoreApplication>
 #ifdef BOOKORBIT_DESKTOP_CHECK
 #include <QGuiApplication>
@@ -15,6 +16,7 @@
 #include <QJsonDocument>
 #include <QCryptographicHash>
 #include <QSemaphore>
+#include <QSslCertificate>
 #include <QUuid>
 #include <cstdio>
 #include <cstdlib>
@@ -40,17 +42,18 @@ std::function<ReaderRecents(const FileCancellation &)> readerRecentsTask(const Q
 }
 QString appliedCfi;
 bool applyAllowed=true;
-bool saveReaderPosition(const QString &path, const QString &expected, const PreparedReaderPosition &prepared, const QString &profile, UiMessage *error) {
-    *error=uiMessage("previous_result_unavailable");
-    if (!applyAllowed || expected!=fakePosition || profile!=fakeProfile) return false;
-    Q_UNUSED(path)
-    if (!prepared.coordinate || !prepared.estimate) return false;
-    appliedCfi=prepared.cfi; fakePosition=prepared.native; return true;
+UiMessage saveReaderPosition(const QString &, const QString &expected, const PreparedReaderPosition &prepared, const QString &profile) {
+    if (!applyAllowed) return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
+    if (expected!=fakePosition || profile!=fakeProfile) return uiMessage("the_reader_position_or_profile_has_changed_retry_sync");
+    if (!prepared.coordinate || prepared.native.isEmpty()) return uiMessage("the_position_does_not_match_this_book");
+    if (!prepared.estimate) return uiMessage("the_position_was_recognized_but_the_book_percentage_could_not_be_b70578");
+    appliedCfi=prepared.cfi; fakePosition=prepared.native; return {};
 }
 bool opened = false, indexed = true;
 QString scanned;
 std::function<void()> afterScan;
-bool openReader(const QString &) { opened = true; return true; }
+QString openedReaderPath;
+bool openReader(const QString &path) { opened = true; openedReaderPath = path; return true; }
 void scanBook(const QString &path) { scanned = path; if (afterScan) afterScan(); }
 bool readerBookIndexed(const QString &) { return indexed; }
 ReaderFileState fakeReader = ReaderFileState::Closed;
@@ -71,6 +74,25 @@ void write(const QString &path, const QByteArray &data) { QFile f(path); require
 int requests(const QString &root, const QString &route) {
     return QJsonDocument::fromJson(contents(root+"/requests.json")).object()[route].toInt();
 }
+static QList<QList<int>> progressPutFiles(const QString &root) {
+    QList<QList<int>> result;
+    const auto path = root + "/progress-writes.json";
+    if (QFile::exists(path)) {
+        for (const auto &body : QJsonDocument::fromJson(contents(path)).array()) {
+            QList<int> ids;
+            for (const auto &entry : body.toObject()["writes"].toArray())
+                ids.append(entry.toObject()["fileId"].toInt());
+            result.append(ids);
+        }
+    }
+    require(result.size() == requests(root, "PUT /api/v1/reading-progress"), "every progress PUT has a captured body");
+    return result;
+}
+static int progressWrites(const QString &root, int id) {
+    int count = 0;
+    for (const auto &ids : progressPutFiles(root)) count += ids.count(id);
+    return count;
+}
 bool waitingForRefresh(const QString &fault) {
     return waitUntil([&] {
         QFile state(fault);
@@ -85,12 +107,267 @@ int rssKiB() {
     return -1;
 }
 
+#include "book_file_check.h"
+#include "catalog_313_check.h"
+
+// Files 101 and 102 have the same confirmed baseline at paragraph 62.
+static void checkStoppedBatch(Client &client, const QString &root, const QString &fault) {
+    require(wait(client, [&] { client.download(2); }) && waitForRecents(client),
+            "download a third book for a mixed sync batch");
+    const auto scope = ClientWorkerCheck::scope(client);
+    const auto path = [&](int id) { return scope + "/records/" + QString::number(id) + ".json"; };
+    for (const auto &id : {"102", "103"}) {
+        auto record = ClientWorkerCheck::record(client, id);
+        record.remove("syncStatus");
+        require(ClientWorkerCheck::save(client, id, record), "start with an unchecked edition and preserve its baseline");
+    }
+    ClientWorkerCheck::publish(client);
+    require(client.syncModel()->rowCount() == 3 && client.syncSummary()["waiting"].toInt() == 2,
+            "the model exposes the two waiting books before the batch");
+    const auto untouched = contents(path(103));
+    const auto thirdStamp = fileStamp(path(103));
+    const auto order = [&] { return QJsonDocument::fromJson(contents(root + "/request-order.json")).array(); };
+    const auto requestStart = order().size();
+    const auto first = ClientWorkerCheck::record(client, "101")["progress"].toObject();
+    const auto title = ClientWorkerCheck::record(client, "102")["book"].toObject()["title"].toString();
+    const auto checkingSecond = uiMessage("checking_file_1_of_2_3").arg(2).arg(3).arg(title).text();
+    const auto stopped = uiMessage("1_files_completed_2_of_3_books_synced_4_of_5_needs_attention_6_waiting_7")
+        .arg(uiMessage("sync_stopped_by_user")).arg(2).arg(3).arg(1).arg(3).arg(1).arg(1).text();
+    const auto previousApplied = appliedCfi;
+    const QString local = "pbr:/webkit?##epubcfi(/6/2!/4/10/1)";
+    fakePosition = local;
+    write(fault, "progress_other"); // Only the first GET moves the remote side to 82.
+    bool requested = false, modal = false;
+    QList<int> counts;
+    QStringList terminal;
+    QObject observer;
+    QObject::connect(&client, &Client::conflictChanged, &observer, [&] {
+        modal = modal || client.progressConflict() || !client.conflictPositions().isEmpty();
+    });
+    QObject::connect(&client, &Client::feedbackChanged, &observer, [&] {
+        if (!requested && client.status() == checkingSecond) {
+            requested = true;
+            client.stopSyncAfterCurrent();
+        }
+        if (client.status() == stopped) terminal.append("status");
+    });
+    QObject::connect(&client, &Client::syncBatchChanged, &observer, [&] {
+        const auto batch = client.syncBatch();
+        const int count = batch["completed"].toInt();
+        if (counts.isEmpty() || counts.last() != count) counts.append(count);
+        if (!batch["running"].toBool()) terminal.append("batch");
+    });
+    QObject::connect(&client, &Client::syncSummaryChanged, &observer, [&] {
+        if (!client.syncBatch()["running"].toBool() && !terminal.contains("completed")) {
+            require(client.syncBookDetails("book:1")["state"] == "conflict" &&
+                    client.syncBookDetails("book:2")["state"] == "synced" &&
+                    client.syncBookDetails("book:3")["state"] == "unknown",
+                    "the published model distinguishes conflict, confirmed upload and untouched file");
+            terminal.append("model");
+        }
+    });
+    QObject::connect(&client, &Client::completed, &observer, [&](const QString &operation, bool success) {
+        require(operation == "sync" && !success && !client.busy() && client.status() == stopped,
+                "the stopped batch reports one terminal sync result after becoming idle");
+        terminal.append("completed");
+    });
+    require(!wait(client, [&] { client.syncAll(); }) && waitForRecents(client) && requested &&
+            !modal && !client.progressConflict() && terminal == QStringList{"status", "batch", "model", "completed"},
+            "stop finishes the active upload and publishes status, counters and model before one completion without a dialog");
+    const auto batch = client.syncBatch(), summary = client.syncSummary();
+    require(counts == QList<int>{0, 1, 2} && !batch["running"].toBool() && batch["stopRequested"].toBool() &&
+            batch["completed"].toInt() == 2 && batch["total"].toInt() == 3 && summary["total"].toInt() == 3 &&
+            summary["attention"].toInt() == 1 && summary["synced"].toInt() == 1 && summary["waiting"].toInt() == 1,
+            "two files finished and each book contributes to exactly one summary group");
+    const auto conflict = readObject(path(101)), uploaded = readObject(path(102));
+    const auto pending = conflict["progress"].toObject(), confirmed = uploaded["progress"].toObject();
+    require(conflict["syncStatus"].toObject()["state"] == "conflict" &&
+            pending["conflictLocal"] == nativeCfi(local) && pending["conflictRemote"].toObject()["cfi"] == "epubcfi(/6/2!/4/82/1)" &&
+            pending["localBase"] == first["localBase"] && pending["remoteBase"] == first["remoteBase"] &&
+            uploaded["syncStatus"].toObject()["state"] == "synced" && !confirmed.contains("outgoing") &&
+            confirmed["localBase"] == nativeCfi(local) && confirmed["remoteBase"].toObject()["cfi"] == nativeCfi(local) &&
+            fakePosition == local && appliedCfi == previousApplied,
+            "the first record keeps both conflicting positions and the second advances only its confirmed baseline");
+    QStringList progress;
+    const auto requestsAfter = order();
+    for (auto i = requestStart; i < requestsAfter.size(); ++i)
+        if (requestsAfter.at(i).toString().contains("/api/v1/reading-progress")) progress.append(requestsAfter.at(i).toString());
+    require(progress == QStringList{"GET /api/v1/reading-progress?fileId=101", "GET /api/v1/reading-progress?fileId=102",
+                                    "PUT /api/v1/reading-progress", "GET /api/v1/reading-progress?fileId=102"} &&
+            progressPutFiles(root).last() == QList<int>{102} &&
+            contents(path(103)) == untouched && fileStamp(path(103)) == thirdStamp &&
+            ClientWorkerCheck::record(client, "103") == QJsonDocument::fromJson(untouched).object(),
+            "the sole PUT is confirmed before stopping and no request or record write touches the third file");
+}
+
+static void checkVerificationCancellation(Client &client, const QString &root) {
+    const auto directory = ClientWorkerCheck::scope(client) + "/records/";
+    const auto first = contents(directory + "101.json"), second = contents(directory + "102.json");
+    const auto downloads = [&](int id) { return requests(root, QString("GET /api/v1/books/files/%1/download").arg(id)); };
+    const int firstGets = downloads(101), secondGets = downloads(102);
+    const auto report = [](int matching, const UiMessage &heading = uiMessage("verification_cancelled")) {
+        return uiMessage("1_files_2_matching_3_different_4_errors_5_unchecked_6_see_book_d_4bf1b3")
+            .arg(heading).arg(2).arg(matching).arg(0).arg(0).arg(2 - matching).text();
+    };
+    QStringList results;
+    QObject observer;
+    QObject::connect(&client, &Client::completed, &observer, [&](const QString &operation, bool success) {
+        require(operation == "verify" && !success && !client.verifyingLibrary() && !client.busy(),
+                "interrupted verification emits only an idle, unsuccessful verification result");
+        results.append(client.status());
+    });
+    {
+        bool requested = false;
+        QStringList published;
+        QObject early;
+        QObject::connect(&client, &Client::operationChanged, &early, [&] {
+            if (requested || !client.verifyingLibrary()) return;
+            requested = true;
+            client.cancelLibraryVerification();
+        });
+        QObject::connect(&client, &Client::feedbackChanged, &early, [&] {
+            if (requested || client.verifyingLibrary()) published.append(client.status());
+        });
+        QObject::connect(&client, &Client::completed, &early, [&] { published.append("completed"); });
+        require(!wait(client, [&] { client.verifyLibrary(); }) && requested &&
+                results == QStringList{report(0)} && published == QStringList{report(0), "completed"} &&
+                downloads(101) == firstGets && downloads(102) == secondGets,
+                "cancellation from operationChanged publishes only the cancelled report before completion");
+        results.clear();
+    }
+    // Let the hash finish without dispatching its queued GUI callback. A stale
+    // digest must not start a download or advance the verification counters.
+    auto &files = ClientWorkerCheck::executor(client);
+    QSemaphore hashed;
+    bool drained = false;
+    client.verifyLibrary();
+    files.submit(&client, [&](const FileCancellation &) { hashed.release(); return true; },
+                 [&](bool, bool) { drained = true; });
+    require(hashed.tryAcquire(1, 10000) && client.verifyingLibrary() && client.busy(),
+            "hold the local digest result before GUI acceptance");
+    client.cancelLibraryVerification();
+    require(waitUntil([&] { return drained && !client.busy(); }) && results == QStringList{report(0)} &&
+            downloads(101) == firstGets && downloads(102) == secondGets,
+            "cancelling the queued digest leaves both files unchecked without any download or late completion");
+    bool between = false;
+    QObject::connect(&client, &Client::feedbackChanged, &observer, [&] {
+        if (!between && client.verifyingLibrary() && client.status() == uiMessage("the_local_file_matches_bookorbit").text()) {
+            between = true;
+            client.cancelLibraryVerification();
+        }
+    });
+    require(!wait(client, [&] { client.verifyLibrary(); }) && between && results == QStringList{report(0), report(1)} &&
+            downloads(101) == firstGets + 1 && downloads(102) == secondGets &&
+            contents(directory + "101.json") == first && contents(directory + "102.json") == second,
+            "between files cancellation counts the finished match once and leaves the next file untouched");
+#ifdef BOOKORBIT_DESKTOP_CHECK
+    results.clear();
+    const auto originalProfile = fakeProfile;
+    bool switched = false;
+    QObject::connect(&client, &Client::feedbackChanged, &observer, [&] {
+        if (!switched && client.verifyingLibrary() && client.status() == uiMessage("the_local_file_matches_bookorbit").text()) {
+            switched = true;
+            fakeProfile = "changed-between-verification-files";
+        }
+    });
+    const auto changed = report(1, uiMessage("the_file_profile_or_account_changed_retry_the_operation"));
+    require(!wait(client, [&] { client.verifyLibrary(); }) && switched && results == QStringList{changed} &&
+            downloads(101) == firstGets + 2 && downloads(102) == secondGets &&
+            contents(directory + "101.json") == first && contents(directory + "102.json") == second,
+            "a profile change between files reports one match and one unchecked file without starting the next download");
+    fakeProfile = originalProfile;
+#endif
+}
+
+static void checkCatalogPersistence(const QUrl &endpoint, const QString &root, const QString &fault) {
+    const auto data = root + "/catalog-persistence";
+    Client client(endpoint, data, nullptr, false);
+    write(fault, "");
+    require(wait(client, [&] { client.login(client.server(), "demo", "demo"); }) && client.total() == 3,
+            "open an isolated catalog for partial metadata writes");
+    const auto records = ClientWorkerCheck::scope(client) + "/records/";
+    for (int fileId : {101, 203, 999}) {
+        const int bookId = fileId == 999 ? 999 : 1;
+        const QJsonObject selected{{"id", fileId}, {"format", "epub"}, {"role", "content"}};
+        const QJsonObject book{{"id", bookId}, {"selectedFile", selected}, {"readingProgress", 15}};
+        const QJsonObject record{{"fileId", fileId}, {"bookId", bookId}, {"book", book}, {"bytes", 1},
+                                 {"sha256", QString(64, 'a')}, {"format", "epub"}};
+        require(ClientWorkerCheck::save(client, QString::number(fileId), record), "seed an offline edition");
+    }
+    const auto unrelated = contents(records + "999.json");
+    const auto path = records + "203.json";
+    const auto block = [&] {
+        require(QFile::rename(path, path + ".held") && QDir().mkdir(path), "block replacement of only the second record");
+        client.resetPresentationWork();
+    };
+    const auto restore = [&] {
+        require(QDir().rmdir(path) && QFile::rename(path + ".held", path), "allow the second record to be saved again");
+        client.resetPresentationWork();
+    };
+    const auto book = [&](const QString &id) { return ClientWorkerCheck::record(client, id).value("book").toObject(); };
+    const auto warning = uiMessage("details_received_but_not_saved_for_offline_use").text();
+    write(fault, "features");
+    block();
+    require(!wait(client, [&] { client.refresh(); }) && client.canRetry() && client.status() == warning &&
+            client.total() == 23 && client.books().value(0).toMap()["readingProgress"].toDouble() == 37.5 &&
+            book("101")["readingProgress"].toDouble() == 37.5 && book("203")["readingProgress"].toInt() == 15 &&
+            client.presentationWork().metadataVisits == 2,
+            "a page stays visible and reports a partial offline save without touching unrelated books");
+    restore();
+    require(wait(client, [&] { client.retry(); }) && client.presentationWork().recordWrites == 1 &&
+            book("203")["readingProgress"].toDouble() == 37.5, "page retry saves only the failed edition");
+
+    auto other = ClientWorkerCheck::record(client, "203");
+    auto metadata = book("203");
+    metadata["readingProgress"] = 82;
+    other["book"] = metadata;
+    require(ClientWorkerCheck::save(client, "203", other), "seed a distinct saved percentage for the second edition");
+    block();
+    require(wait(client, [&] { client.showDetail(1); }) && client.detail()["notice"] == warning &&
+            client.detail()["description"].toString().contains("Аннотация") && book("101")["detailed"].toBool() &&
+            !book("203")["detailed"].toBool() && client.presentationWork().metadataVisits == 2,
+            "the card shows received details and its own warning after a partial offline save");
+    restore();
+    require(wait(client, [&] { client.refreshDetail(); }) && client.detail()["notice"].toString().isEmpty() &&
+            client.presentationWork().recordWrites == 1 && book("203")["detailed"].toBool(),
+            "reloading the card repairs only the failed edition and clears its warning");
+    client.resetPresentationWork();
+    require(wait(client, [&] { client.refreshDetail(); }) && client.presentationWork().metadataVisits == 2 &&
+            client.presentationWork().recordWrites == 0 && contents(records + "999.json") == unrelated,
+            "identical verified details visit only the two editions and perform no writes");
+    write(fault, "job_metadata401");
+    client.refreshDetail();
+    require(waitingForRefresh(fault), "detail request is waiting for session renewal");
+    client.closeDetail();
+    require(wait(client, [&] { write(fault, "release_with_error"); }) && !client.detailVisible() &&
+            client.status().isEmpty() && !client.canRetry() && client.authenticated(),
+            "a failed refresh cannot publish a file error for the closed card");
+    write(fault, "detail_error");
+    require(wait(client, [&] { client.showDetail(1); client.closeDetail(); }) && !client.detailVisible() &&
+            client.status().isEmpty() && !client.canRetry(), "a late HTTP error cannot publish feedback for a closed card");
+    write(fault, "");
+    const auto queries = requests(root, "POST /api/v1/books/query");
+    Client restarted(endpoint, data);
+    restarted.startupRestoreSession();
+    require(waitUntil([&] { return restarted.authenticated() && !restarted.libraryLoading(); }) &&
+            restarted.offlineOnly() && requests(root, "POST /api/v1/books/query") == queries,
+            "records without readable files still select Downloads and suppress the startup query");
+    for (const auto &id : {QString("101"), QString("203")}) {
+        const auto stored = ClientWorkerCheck::record(restarted, id).value("book").toObject();
+        require(stored == book(id) && stored["selectedFile"].toObject()["id"].toInt() == id.toInt() &&
+                stored["readingProgress"].toDouble() == (id == "101" ? 37.5 : 82.0),
+                "detail omission preserves each edition's choice and percentage across restart");
+    }
+}
+
 int main(int argc, char **argv) {
 #ifdef BOOKORBIT_DESKTOP_CHECK
     QGuiApplication app(argc, argv);
 #else
+    qputenv("QT_PLUGIN_PATH", "/ebrmain/plugins");
     QCoreApplication app(argc, argv);
 #endif
+    ProgressCacheScope progressCaches;
     QTranslator russian;
     require(russian.load(":/translations/bookorbit_ru.qm"), "Russian translation catalog loaded");
     app.installTranslator(&russian);
@@ -102,14 +379,47 @@ int main(int argc, char **argv) {
         std::printf("point=%s approximatePercentage=%.8f\n",qPrintable(point),percentage);
         return 0;
     }
+    const QUrl endpoint(qEnvironmentVariable("BOOKORBIT_TEST_ENDPOINT", "http://host.containers.internal:8766"));
+#ifdef BOOKORBIT_DESKTOP_CHECK
+    if (argc == 4 && QByteArray(argv[3]) == "--stream-limit") {
+        checkStreamedBookLimit(endpoint, QString::fromLocal8Bit(argv[1]), QString::fromLocal8Bit(argv[2]));
+        return 0;
+    }
+#endif
     require(argc == 3, "data directory and fixture fault file supplied");
     const QString root = QString::fromLocal8Bit(argv[1]), fault = QString::fromLocal8Bit(argv[2]);
-    const QUrl endpoint(qEnvironmentVariable("BOOKORBIT_TEST_ENDPOINT", "http://host.containers.internal:8766"));
     Client c(endpoint, root); require(waitForLibrary(c),"registry snapshot loaded");
     write(fault, "");
     require(!c.configure("http://example.com", "demo"), "reject non-local HTTP");
     require(!c.configure("https://user:secret@example.com", "a"), "reject URL credentials");
     require(!c.configure("https://example.com?token=secret", "a"), "reject URL query");
+    {
+        const QString tlsRoot=root+"/tls-host-switch";
+        require(QDir().mkpath(tlsRoot+"/certificates") &&
+            QFile::copy(":/books-lan-ca.pem",tlsRoot+"/certificates/first.example.test.pem"),
+            "seed a CA trusted only by the first host");
+        const auto ca=QSslCertificate::fromPath(tlsRoot+"/certificates/first.example.test.pem");
+        Client tls(endpoint,tlsRoot);
+        require(!ca.isEmpty() && waitForLibrary(tls) && tls.configure("https://first.example.test","demo") && waitForLibrary(tls),
+            "configure first TLS host");
+        const auto firstRequest=ClientWorkerCheck::sessionRequest(tls,"/api/v1/books/query");
+        require(firstRequest.sslConfiguration().caCertificates().contains(ca.first()) &&
+            tls.configure("https://second.example.test","demo") && waitForLibrary(tls),"first host loads its scoped CA");
+        const auto secondRequest=ClientWorkerCheck::sessionRequest(tls,"/api/v1/books/query");
+        require(secondRequest.url().host()=="second.example.test" &&
+            !secondRequest.sslConfiguration().caCertificates().contains(ca.first()),
+            "switching TLS hosts removes the previous host's private CA from built requests");
+    }
+    {
+        Client rejected(endpoint,root+"/rejected-login");
+        require(waitForLibrary(rejected),"load isolated rejected login account");
+        const int logins=QFile::exists(root+"/requests.json") ? requests(root,"POST /api/v1/auth/login") : 0;
+        require(!wait(rejected,[&] { rejected.login(rejected.server(),"demo","wrong-password"); }) &&
+            !rejected.authenticated() && !rejected.hasSavedSession() &&
+            requests(root,"POST /api/v1/auth/login")==logins+1 &&
+            !QFile::exists(ClientWorkerCheck::scope(rejected)+"/session.json"),
+            "HTTP 401 login does not authenticate, save credentials or replay the login");
+    }
     int configured = 0;
     const auto settingsConnection = QObject::connect(&c, &Client::completed, &c, [&](const QString &operation, bool) {
         if (operation == "settings") ++configured;
@@ -157,16 +467,37 @@ int main(int argc, char **argv) {
         const int prompts = networkConnectCalls;
         const int refreshes = requests(root,"POST /api/v1/auth/refresh");
         const int catalogRequests = requests(root,"POST /api/v1/books/query");
-        Client restarted(endpoint,root);
+        FileExecutor executor;
+        WorkerGate gate(executor, &app);
+        Client restarted(executor, endpoint, root);
         int completed = 0;
         QObject::connect(&restarted,&Client::completed,&restarted,[&] { ++completed; });
         restarted.startupRestoreSession();
+        require(waitUntil([&] { return restarted.authenticated() && gate.entered->load(); }) &&
+                restarted.libraryLoading() && requests(root,"POST /api/v1/books/query") == catalogRequests,
+                "a restored session waits for the registry snapshot before background browsing");
+        gate.open();
         require(waitUntil([&] { return restarted.authenticated() && restarted.books().size() == 3; }) &&
                 !restarted.busy() && !completed && restarted.status().isEmpty() && networkConnectCalls == prompts &&
                 requests(root,"POST /api/v1/auth/refresh") == refreshes+1 &&
                 requests(root,"POST /api/v1/books/query") == catalogRequests+1 &&
                 restarted.hasSavedSession() && contents(sessionFile) != oldSession,
                 "online startup persists the rotated session and loads an empty local library's catalog quietly");
+    }
+    {
+        const int prompts = networkConnectCalls;
+        const int before = requests(root, "POST /api/v1/books/query");
+        FileExecutor executor;
+        WorkerGate gate(executor, &app);
+        Client restarted(executor, endpoint, root);
+        restarted.startupRestoreSession();
+        require(waitUntil([&] { return restarted.authenticated() && gate.entered->load(); }) && restarted.libraryLoading(),
+                "choose a tab while the initial library snapshot is pending");
+        restarted.selectTab(0);
+        gate.open();
+        require(waitForRecents(restarted) && restarted.offlineOnly() && !restarted.busy() &&
+                requests(root, "POST /api/v1/books/query") == before && networkConnectCalls == prompts,
+                "a user choice of Downloads beats background browsing even when the registry is empty");
     }
     for (const QByteArray faultMode : {"audit_catalog_error", "bad_catalog_json"}) {
         Client restarted(endpoint,root);
@@ -219,8 +550,40 @@ int main(int argc, char **argv) {
         write(fault,"");
         require(waitUntil([&] { return oldReply.isNull(); }) && restarted.username() == "other-user" &&
                 !restarted.authenticated() && !restarted.hasSavedSession() &&
-                !QFile::exists(restarted.downloadDirectory()+"/session.json") && contents(firstScope+"/session.json") == saved,
+                !QFile::exists(ClientWorkerCheck::scope(restarted)+"/session.json") && contents(firstScope+"/session.json") == saved,
                 "old refresh reply leaves both account scopes' credentials intact");
+    }
+    {
+        require(waitUntil([&] { return ClientWorkerCheck::coversIdle(c) && ClientWorkerCheck::coversIdle(resumed) &&
+            ClientWorkerCheck::coversIdle(pending); }),"settle other accounts before holding a specific cover");
+        Client oldCover(endpoint,root+"/cover-account-switch");
+        require(waitForLibrary(oldCover),"load isolated cover account");
+        write(fault,"hold_cover");
+        require(wait(oldCover,[&] { oldCover.login(oldCover.server(),"demo","demo"); }) &&
+            waitUntil([&] {
+                QFile state(fault);
+                return state.open(QIODevice::ReadOnly) && state.readAll()=="cover_waiting";
+            }),"hold an old account's cover HTTP response");
+        const auto oldReply=ClientWorkerCheck::coverReply(oldCover);
+        const QString oldScope=ClientWorkerCheck::scope(oldCover);
+        const auto coverIndex=[](const QString &scope) {
+            QFile file(scope+"/cover-index.json");
+            return file.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(file.readAll()).object() : QJsonObject{};
+        };
+        const auto oldIndex=coverIndex(oldScope);
+        require(oldReply && oldReply->url().path()=="/api/v1/books/1/thumbnail" && !oldIndex.contains("1") &&
+            !QFile::exists(oldScope+"/cover-1.png"),"the held response belongs to uncached cover 1");
+        require(oldReply && oldCover.configure("https://other.example.test","other-user") && waitForLibrary(oldCover),
+            "switch host and account while a cover response is pending");
+        const auto newIndex=coverIndex(ClientWorkerCheck::scope(oldCover));
+        write(fault,"");
+        require(waitUntil([&] { return oldReply.isNull() && ClientWorkerCheck::coversIdle(oldCover); }) &&
+            oldCover.coverUrl(1).isEmpty() && !oldCover.authenticated() &&
+            !QFile::exists(oldScope+"/cover-1.png") &&
+            coverIndex(oldScope)==oldIndex && !coverIndex(oldScope).contains("1") &&
+            coverIndex(ClientWorkerCheck::scope(oldCover))==newIndex &&
+            !newIndex.contains("1"),
+            "old host's late cover cannot publish pixels or cache metadata into either account");
     }
     write(sessionFile, QJsonDocument(QJsonObject{{"refreshToken", QString(64, '0')}, {"password", "legacy secret"}}).toJson());
     require(QFile::setPermissions(sessionFile, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadGroup | QFileDevice::ReadOther), "seed permissive legacy session");
@@ -260,7 +623,12 @@ int main(int argc, char **argv) {
     write(fault, "");
     require(wait(c, [&] { c.retry(); }) && c.books().size() == 3, "catalog retry restores fresh online books");
     write(fault, "renew");
-    require(wait(c, [&] { c.refresh(); }) && c.authenticated(), "catalog 401 renews session and retries once");
+    const int beforeCatalogReplay=requests(root,"POST /api/v1/books/query");
+    const int beforeCatalogRefresh=requests(root,"POST /api/v1/auth/refresh");
+    require(wait(c, [&] { c.refresh(); }) && c.authenticated() &&
+        requests(root,"POST /api/v1/books/query")==beforeCatalogReplay+2 &&
+        requests(root,"POST /api/v1/auth/refresh")==beforeCatalogRefresh+1,
+        "safe POST catalog renews once and performs exactly one replay");
     require(!c.books()[1].toMap()["needsRepair"].toBool(), "new book offers first download, not repair");
     write(fault, "renew");
     require(wait(c, [&] { c.download(0); }) && c.authenticated(), "download 401 renews session and retries once");
@@ -394,12 +762,12 @@ int main(int argc, char **argv) {
             "unchanged progress uses GET without downloading EPUB again");
     require(!c.presentationWork().uploadPreparations && !c.presentationWork().remotePreparations && !c.presentationWork().conflictPreviews,
             "equal positions prepare neither direction");
-    const int beforeMetadataPosts=requests(root,"POST /api/v1/books/files/101/progress");
+    const int beforeMetadataPuts=requests(root,"PUT /api/v1/reading-progress");
     write(fault,"detail_error");
     require(!wait(c,[&] { c.syncFile(101); }) && c.books()[0].toMap()["readingProgress"]==uploadedPercentage,
             "metadata refresh failure is visible and keeps the last displayed percentage");
     write(fault,"");
-    require(wait(c,[&] { c.syncFile(101); }) && requests(root,"POST /api/v1/books/files/101/progress")==beforeMetadataPosts,
+    require(wait(c,[&] { c.syncFile(101); }) && requests(root,"PUT /api/v1/reading-progress")==beforeMetadataPuts,
             "retry after metadata failure keeps the agreed position without another upload");
     fakePosition="pbr:/webkit?##epubcfi(/6/2!/4/6/1)";
     const int beforeMovedDownload=requests(root,"GET /api/v1/books/files/101/download");
@@ -413,6 +781,11 @@ int main(int argc, char **argv) {
     const auto beforeIncoming=c.books()[0].toMap()["readingProgress"];
     applyAllowed=false; opened=false; c.resetPresentationWork();
     require(!wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }), "native write failure is not reported as synchronization success");
+    const auto refusal = uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
+    const auto rejectedRecord = readObject(ClientWorkerCheck::scope(c) + "/records/101.json");
+    require(c.status() == refusal.text() && rejectedRecord["syncStatus"].toObject()["message"] == refusal.toJson() &&
+            rejectedRecord["progress"].toObject().contains("pending"),
+            "a rejected native write keeps its localized error and the incoming intent");
     require(c.presentationWork().remotePreparations==1 && !c.presentationWork().uploadPreparations && !c.presentationWork().conflictPreviews,
             "incoming position prepares only the native action");
     require(c.books()[0].toMap()["readingProgress"]==beforeIncoming && c.detail()["readingProgress"]==beforeIncoming,
@@ -458,20 +831,20 @@ int main(int argc, char **argv) {
     fakePosition="pbr:/webkit?##epubcfi(/6/2!/4/10/1)";
     write(fault,"progress_other");
     require(!wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }) && c.progressConflict(), "two changed sides create explicit conflict");
-    const int conflictGets=requests(root,"GET /api/v1/books/files/101/progress");
+    const int conflictGets=requests(root,"GET /api/v1/reading-progress?fileId=101");
     c.dismissConflict(); networkAvailable=false;
     c.inspectConflict(101);
     require(waitUntil([&] { return !c.busy(); }), "offline conflict preparation completes");
     require(c.progressConflict() && c.conflictPositions().size()==2 && !c.conflictPositions()[0].toMap()["excerpt"].toString().isEmpty() &&
-            requests(root,"GET /api/v1/books/files/101/progress")==conflictGets, "saved conflict opens offline with local text context and no GET");
+            requests(root,"GET /api/v1/reading-progress?fileId=101")==conflictGets, "saved conflict opens offline with local text context and no GET");
     const auto excerpt=c.conflictPositions()[0].toMap()["excerpt"];
     require(c.setLanguage("en") && !c.busy() && c.conflictPositions()[0].toMap()["excerpt"]==excerpt &&
             c.setLanguage("ru") && !c.busy(),"conflict translation reuses verified previews without a new file task");
     networkAvailable=true;
-    const int revision=c.conflictRevision(), postsBeforeChoice=requests(root,"POST /api/v1/books/files/101/progress");
+    const int revision=c.conflictRevision(), putsBeforeChoice=requests(root,"PUT /api/v1/reading-progress");
     fakePosition="pbr:/webkit?##epubcfi(/6/2!/4/12/1)";
     require(!wait(c,[&] { c.resolveProgress(true); }) && c.progressConflict() && c.conflictRevision()>revision &&
-            requests(root,"POST /api/v1/books/files/101/progress")==postsBeforeChoice, "changed explicit choice refreshes both variants without an automatic write");
+            requests(root,"PUT /api/v1/reading-progress")==putsBeforeChoice, "changed explicit choice refreshes both variants without an automatic write");
     require(wait(c,[&] { c.resolveProgress(true); }) && !c.progressConflict(), "explicit local conflict choice rechecks and uploads");
     fakePosition="pbr:/webkit?##epubcfi(/6/2!/4/12/1)";
     write(fault,"progress_metadata");
@@ -488,46 +861,70 @@ int main(int argc, char **argv) {
     blockedPath.clear();
     require(wait(c,[&] { c.syncAll(); }), "batch retry reconciles both downloaded books");
     const QString untouched=QString::fromUtf8(contents(scope+"/records/102.json"));
-    int otherGets=requests(root,"GET /api/v1/books/files/102/progress");
+    int otherGets=requests(root,"GET /api/v1/reading-progress?fileId=102");
     write(fault,"slow_progress");
     require(!wait(c,[&] {
         c.syncAll(); QTimer::singleShot(100,&c,[&] { c.stopSyncAfterCurrent(); });
     }) && c.syncBatch()["completed"].toInt()==1 && !c.busy() &&
-        requests(root,"GET /api/v1/books/files/102/progress")==otherGets &&
+        requests(root,"GET /api/v1/reading-progress?fileId=102")==otherGets &&
         QString::fromUtf8(contents(scope+"/records/102.json"))==untouched,
         "stop during GET finishes one file and preserves every unprocessed record");
     write(fault,"");
     auto stopBetween=QObject::connect(&c,&Client::syncBatchChanged,&c,[&] {
         if (c.syncBatch()["running"].toBool() && c.syncBatch()["completed"].toInt()==1) c.stopSyncAfterCurrent();
     });
-    require(!wait(c,[&] { c.syncAll(); }) && requests(root,"GET /api/v1/books/files/102/progress")==otherGets,
+    require(!wait(c,[&] { c.syncAll(); }) && requests(root,"GET /api/v1/reading-progress?fileId=102")==otherGets,
         "stop at the queued transition never starts the next file");
     QObject::disconnect(stopBetween);
     fakePosition="pbr:/webkit?##epubcfi(/6/2!/4/20/1)";
-    const int posts=requests(root,"POST /api/v1/books/files/101/progress");
+    const int progressPuts=requests(root,"PUT /api/v1/reading-progress");
     write(fault,"slow_confirm");
     require(!wait(c,[&] {
         c.syncAll(); QTimer::singleShot(100,&c,[&] { c.stopSyncAfterCurrent(); });
-    }) && requests(root,"POST /api/v1/books/files/101/progress")==posts+1 &&
-        requests(root,"GET /api/v1/books/files/102/progress")==otherGets &&
+    }) && requests(root,"PUT /api/v1/reading-progress")==progressPuts+1 &&
+        requests(root,"GET /api/v1/reading-progress?fileId=102")==otherGets &&
         !QJsonDocument::fromJson(contents(scope+"/records/101.json")).object()["progress"].toObject().contains("outgoing"),
-        "stop after POST still confirms the current file before returning");
-    fakePosition="pbr:/webkit?##epubcfi(/6/2!/4/22/1)";
-    write(fault,"uncertain_post");
-    require(!wait(c,[&] {
-        c.syncAll(); QTimer::singleShot(0,&c,[&] { c.stopSyncAfterCurrent(); });
-    }) && QJsonDocument::fromJson(contents(scope+"/records/101.json")).object()["progress"].toObject().contains("outgoing") &&
-        c.syncBooks()[0].toMap()["state"]=="uncertain", "unknown send outcome remains journaled after stopping");
-    write(fault,"");
-    require(wait(c,[&] { c.syncAll(); }), "a fresh batch reconciles a stopped uncertain send");
+        "stop after PUT still confirms the current file before returning");
+    for (const QByteArray failure : {"uncertain_put", "lost_put_response"}) {
+        fakePosition = failure == "uncertain_put" ? "pbr:/webkit?##epubcfi(/6/2!/4/22/1)"
+                                                   : "pbr:/webkit?##epubcfi(/6/2!/4/24/1)";
+        const QString get = "GET /api/v1/reading-progress?fileId=101", put = "PUT /api/v1/reading-progress";
+        const auto progressOrder = [&] {
+            QStringList result;
+            const auto sent = progressPutFiles(root);
+            int index = 0;
+            for (const auto &entry : QJsonDocument::fromJson(contents(root+"/request-order.json")).array()) {
+                const auto route = entry.toString();
+                if (route == get || (route == put && sent.at(index++).contains(101))) result.append(route);
+            }
+            return result;
+        };
+        const auto beforeOrder = progressOrder();
+        const int beforePuts = progressWrites(root,101);
+        const int beforeGets = requests(root,get);
+        write(fault,failure);
+        require(!wait(c,[&] {
+            c.syncAll(); QTimer::singleShot(0,&c,[&] { c.stopSyncAfterCurrent(); });
+        }) && QJsonDocument::fromJson(contents(scope+"/records/101.json")).object()["progress"].toObject().contains("outgoing") &&
+            c.syncBooks()[0].toMap()["state"]=="uncertain" &&
+            progressWrites(root,101)==beforePuts+1 && requests(root,get)==beforeGets+1 &&
+            progressOrder().mid(beforeOrder.size())==QStringList{get,put},
+            "uncertain accepted PUT is sent once and preserves its recovery intent");
+        write(fault,"");
+        require(wait(c,[&] { c.syncAll(); }) && progressWrites(root,101)==beforePuts+1 &&
+            requests(root,get)==beforeGets+2 &&
+            progressOrder().mid(beforeOrder.size())==QStringList{get,put,get} &&
+            !QJsonDocument::fromJson(contents(scope+"/records/101.json")).object()["progress"].toObject().contains("outgoing"),
+            "fresh GET confirms an accepted uncertain PUT and clears outgoing without replay");
+    }
     auto stopLast=QObject::connect(&c,&Client::syncBatchChanged,&c,[&] {
         if (c.syncBatch()["running"].toBool() && c.syncBatch()["completed"].toInt()==2) c.stopSyncAfterCurrent();
     });
     require(!wait(c,[&] { c.syncAll(); }) && c.syncBatch()["completed"].toInt()==2 && c.status().contains("пользователем"),
         "stop on the last file keeps its confirmed result and reports the requested stop");
     QObject::disconnect(stopLast);
-    otherGets=requests(root,"GET /api/v1/books/files/102/progress"); write(fault,"relogin");
-    require(!wait(c,[&] { c.syncAll(); }) && !c.authenticated() && requests(root,"GET /api/v1/books/files/102/progress")==otherGets &&
+    otherGets=requests(root,"GET /api/v1/reading-progress?fileId=102"); write(fault,"relogin");
+    require(!wait(c,[&] { c.syncAll(); }) && !c.authenticated() && requests(root,"GET /api/v1/reading-progress?fileId=102")==otherGets &&
         c.status().contains("войдите снова"),"authorization loss stops the sync queue without starting the next file");
     require(wait(c,[&] { c.login(c.server(),"demo","demo"); }),"restore session after sync authorization stop");
     c.setUiContext("sync"); require(wait(c,[&] { c.syncAll(); }),"prepare successful sync feedback");
@@ -536,34 +933,34 @@ int main(int argc, char **argv) {
 
 
     fakePosition="pbr:/webkit?##epubcfi(/6/2!/4/18/1)";
-    const int beforePagePosts = requests(root, "POST /api/v1/books/files/101/progress");
+    const int beforePagePuts = requests(root, "PUT /api/v1/reading-progress");
     write(fault,"progress_page");
     require(!wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }) && c.status().contains("страниц") &&
-            requests(root, "POST /api/v1/books/files/101/progress") == beforePagePosts,
-            "server page number blocks outgoing POST and remains intact on retry");
+            requests(root, "PUT /api/v1/reading-progress") == beforePagePuts,
+            "server page number blocks outgoing PUT and remains intact on retry");
     require(!wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }) && c.status().contains("страниц") &&
-            requests(root, "POST /api/v1/books/files/101/progress") == beforePagePosts,
+            requests(root, "PUT /api/v1/reading-progress") == beforePagePuts,
             "server page number survives blocked upload");
     write(fault,"progress_page_conflict");
     require(!wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }) && c.progressConflict(), "page-number record can still require explicit conflict choice");
     require(!wait(c,[&] { c.resolveProgress(true); }) && c.status().contains("страниц") &&
-            requests(root, "POST /api/v1/books/files/101/progress") == beforePagePosts,
+            requests(root, "PUT /api/v1/reading-progress") == beforePagePuts,
             "explicit local choice cannot erase remote page number");
     write(fault,"changed");
-    const int beforeChangedPosts=requests(root,"POST /api/v1/books/files/101/progress");
+    const int beforeChangedPuts=requests(root,"PUT /api/v1/reading-progress");
     require(!wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }) && c.progressConflict(), "ordinary sync trusts downloaded identity until a full check");
     require(requests(root,"GET /api/v1/books/files/101/download")+requests(root,"GET /api/v1/books/files/102/download")==syncDownloads,
             "first, incoming, changed, conflict and batch progress checks never download books");
     const QByteArray beforeCheck=contents(scope+"/records/101.json"), beforeFile=contents(file);
     const auto beforeRecord=QJsonDocument::fromJson(beforeCheck).object();
     const QString beforeApplied=appliedCfi;
-    const int beforeProgressGets=requests(root,"GET /api/v1/books/files/101/progress")+requests(root,"GET /api/v1/books/files/102/progress");
+    const int beforeProgressGets=requests(root,"GET /api/v1/reading-progress?fileId=101")+requests(root,"GET /api/v1/reading-progress?fileId=102");
     require(!wait(c,[&] { c.verifyLibrary(); }) && c.status().contains("совпало: 1; отличается: 1; ошибок: 0"), "full check counts files and detects changed server content");
     auto checkedRecord=QJsonDocument::fromJson(contents(scope+"/records/101.json")).object();
     require(checkedRecord["remoteFileChanged"].toBool() && checkedRecord["progress"]==beforeRecord["progress"] &&
             checkedRecord["sha256"]==beforeRecord["sha256"] && contents(file)==beforeFile && appliedCfi==beforeApplied &&
-            requests(root,"GET /api/v1/books/files/101/progress")+requests(root,"GET /api/v1/books/files/102/progress")==beforeProgressGets &&
-            requests(root,"POST /api/v1/books/files/101/progress")==beforeChangedPosts,
+            requests(root,"GET /api/v1/reading-progress?fileId=101")+requests(root,"GET /api/v1/reading-progress?fileId=102")==beforeProgressGets &&
+            requests(root,"PUT /api/v1/reading-progress")==beforeChangedPuts,
             "verification preserves books and progress and never calls progress API");
     require(!wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }) && c.status().contains("приостановлен"), "known mismatch blocks progress before network access");
     Client mismatchRestart(endpoint,root); require(waitForLibrary(mismatchRestart),"registry snapshot loaded");
@@ -605,6 +1002,7 @@ int main(int argc, char **argv) {
     require(QDir().rmdir(verificationRecordPath) && QFile::rename(verificationRecordPath+".saved",verificationRecordPath), "restore verification record storage");
     write(fault,"");
     require(wait(c,[&] { c.verifyLibrary(); }), "verification recovers after storage failure");
+    checkVerificationCancellation(c, root);
     for (const auto mode : {"slow","slow_refresh"}) {
         write(fault,mode);
         const auto previousResult=c.books()[0].toMap()["syncResult"];
@@ -628,6 +1026,20 @@ int main(int argc, char **argv) {
     require(!wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }) && !c.busy(), "network failure leaves durable progress available for retry");
     networkAvailable=true;
     require(c.setDiagnosticLogging(true) && c.diagnosticLogPath()==root+"/diagnostic.log", "diagnostics stay in application directory");
+    {
+        const QString marker = "exclude-from-diagnostics";
+        const QString url = "https://" + marker + "@example.test/file?key=" + marker + "#" + marker;
+        c.logDiagnostic("filter.check", {{"url", url}, {"source", url}, {"http", 200},
+            {"response", marker}, {"authorization", marker}, {"refreshToken", marker},
+            {"device", QJsonObject{{"firmware", "test"}, {"username", marker}}},
+            {"detail", QJsonObject{{"body", marker}}}});
+        const auto line = contents(c.diagnosticLogPath()).trimmed().split('\n').last();
+        const auto entry = QJsonDocument::fromJson(line).object();
+        require(!line.contains(marker.toUtf8()) && entry["event"] == "filter.check" &&
+                entry["url"] == "https://example.test/file" && entry["source"] == entry["url"] &&
+                entry["device"].toObject()["firmware"] == "test" && entry["http"] == 200,
+                "diagnostics keep selected metadata and omit credentials, bodies and signed URL parameters");
+    }
     fakePosition.clear();
     fakeReader = ReaderFileState::Open;
     require(!wait(c, [&] { c.download(0); }) && c.localFile(0) == file, "open reader blocks replacement");
@@ -697,8 +1109,8 @@ int main(int argc, char **argv) {
     const auto progressBeforeRepair = QJsonDocument::fromJson(contents(scope+"/records/101.json")).object()["progress"].toObject();
     require(c.books()[0].toMap()["downloaded"].toBool(),"warm presentation before external same-size corruption");
     write(file, QByteArray(contents(file).size(), 'x'));
-    const int corruptedPosts=requests(root,"POST /api/v1/books/files/101/progress");
-    require(!wait(c,[&] { c.syncFile(101); }) && requests(root,"POST /api/v1/books/files/101/progress")==corruptedPosts,
+    const int corruptedPuts=requests(root,"PUT /api/v1/reading-progress");
+    require(!wait(c,[&] { c.syncFile(101); }) && requests(root,"PUT /api/v1/reading-progress")==corruptedPuts,
             "fresh digest check blocks sync before refreshing the cached presentation");
     const QString damagedRecord=scope+"/records/101.json";
     require(QFile::rename(damagedRecord,damagedRecord+".held") && QDir().mkdir(damagedRecord),"inject damaged-record save failure");
@@ -936,6 +1348,15 @@ int main(int argc, char **argv) {
     require(folders.setDiagnosticLogging(true) && folders.diagnosticLogging() &&
             contents(folders.diagnosticLogPath()).contains("diagnostics enabled"), "diagnostic logging is opt-in");
     require(wait(folders, [&] { folders.login(folders.server(), "demo", "demo"); }), "folder check login");
+    const auto loggedRefreshBefore=QJsonDocument::fromJson(contents(ClientWorkerCheck::scope(folders)+"/session.json")).object()["refreshToken"].toString().toUtf8();
+    write(fault,"renew");
+    require(wait(folders,[&] { folders.refresh(); }),"exercise token refresh while diagnostics are enabled");
+    const auto loggedRefreshAfter=QJsonDocument::fromJson(contents(ClientWorkerCheck::scope(folders)+"/session.json")).object()["refreshToken"].toString().toUtf8();
+    const auto diagnosticBytes=contents(folders.diagnosticLogPath());
+    require(!loggedRefreshBefore.isEmpty() && !loggedRefreshAfter.isEmpty() &&
+        !diagnosticBytes.contains("local-development-only") && !diagnosticBytes.contains(loggedRefreshBefore) &&
+        !diagnosticBytes.contains(loggedRefreshAfter) && !diagnosticBytes.contains("Bearer ") && !diagnosticBytes.contains("demo"),
+        "login and refresh diagnostics omit access token, both refresh tokens and credentials");
     require(wait(folders, [&] { folders.download(0); }), "download before choosing folder");
     const QString beforeChoice = folders.localFile(0);
     require(!folders.setDownloadDirectory("/mnt/ext1/system") &&
@@ -978,6 +1399,11 @@ int main(int argc, char **argv) {
             contents(folders.diagnosticLogPath()).contains("folder save failed"),
             "diagnostic logging remains usable when preferences cannot be saved");
     require(QDir().rmdir(preferences) && QFile::rename(preferences+".saved", preferences), "restore folder settings");
+    {
+        Client restarted(endpoint, folderRoot);
+        require(waitForLibrary(restarted) && restarted.downloadDirectory() == second,
+                "restart after a failed folder change keeps the last saved destination");
+    }
     const QString accountsFile = folderRoot+"/accounts.json";
     require(QFile::rename(accountsFile, accountsFile+".saved") && QDir().mkdir(accountsFile), "inject account settings save failure");
     require(!folders.configure("https://books.example.test", "other") && folders.status().contains("код") &&
@@ -990,8 +1416,10 @@ int main(int argc, char **argv) {
         for (bool shared : {false, true}) for (bool replacement : {false, true}) for (int phase = 0; phase < 3; ++phase) {
             const QString caseName = "bookorbit-check-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
             const QString caseRoot = root+"/"+caseName;
-            Client setup(endpoint, caseRoot, nullptr, false); require(waitForLibrary(setup),"registry snapshot loaded");
-            require((setup.configure(endpoint.toString(), "demo") && waitForLibrary(setup)), "prepare isolated transfer recovery account");
+            {
+                Client setup(endpoint, caseRoot, nullptr, false); require(waitForLibrary(setup),"registry snapshot loaded");
+                require((setup.configure(endpoint.toString(), "demo") && waitForLibrary(setup)), "prepare isolated transfer recovery account");
+            }
             const QString caseScope = caseRoot+"/"+accountKey;
             const QString directory = shared ? "/mnt/ext1/books/"+caseName : caseScope;
             require(QDir().mkpath(directory) && QDir().mkpath(caseScope+"/transfers"), "prepare recovery paths");
@@ -1054,8 +1482,9 @@ int main(int argc, char **argv) {
             }
             std::printf("RECOVERY: format=%s shared=%d replacement=%d phase=%d\n",qPrintable(format),shared,replacement,phase);
             Client recovered(endpoint,caseRoot); require(waitForLibrary(recovered),"registry snapshot loaded");
-            require(waitForMaintenance(recovered),"background recovery validation completes");
-            require(!QFile::exists(journal) && !QFile::exists(part), "restart resolves durable transfer journal and staging file");
+            require(waitUntil([&] {
+                return !QFile::exists(journal) && !QFile::exists(part) && ClientWorkerCheck::maintenanceIdle(recovered);
+            }), "restart resolves durable transfer journal and staging file");
             require(phase == 2 ? QFile::exists(nextPath) && !QFile::exists(previousPath) && contents(nextPath)==nextBytes :
                     !QFile::exists(nextPath) && (!replacement || (QFile::exists(previousPath) && contents(previousPath)==previousBytes)),
                     "recovery follows committed record for initial and replacement downloads in every format and directory");
@@ -1110,7 +1539,7 @@ int main(int argc, char **argv) {
     require(features.detail()["canSync"].toBool(), "downloaded FB2 exposes sync action");
     const auto previousPosition=fakePosition;
     fakePosition="pbr:/word?page=0&offs=20";
-    const int epubPosts=requests(root,"POST /api/v1/books/files/101/progress");
+    const int epubPuts=progressWrites(root,101);
     const auto originalFb2=contents(fb2Path);
     bool resetDone=false;
     ClientWorkerCheck::executor(features).submit(&features,[](const FileCancellation &) { resetProgressWork(); return true; },
@@ -1121,11 +1550,12 @@ int main(int argc, char **argv) {
     ClientWorkerCheck::executor(features).submit(&features,[](const FileCancellation &) { return progressWork(); },
         [&](const ProgressWork &work,bool) { fbWork=work; measured=true; });
     require(waitUntil([&] { return measured; }) && fbWork.fb2Parses==1,"one FB2 parse covers the entire real Client upload operation");
-    require(requests(root,"POST /api/v1/books/files/202/progress")==1 &&
-            requests(root,"POST /api/v1/books/files/101/progress")==epubPosts, "FB2 progress uses its own file identity");
+    require(progressWrites(root,202)==1 &&
+            progressWrites(root,101)==epubPuts, "FB2 progress uses its own file identity");
     require(wait(features,[&] { features.syncFile(202); }) &&
-            requests(root,"POST /api/v1/books/files/202/progress")==1, "unchanged FB2 does not echo upload");
+            progressWrites(root,202)==1, "unchanged FB2 does not echo upload");
     fakePosition="pbr:/word?page=0&offs=21";
+    const int bookGets = requests(root,"GET /api/v1/reading-progress?bookId=1");
     write(fault,"fb2_remote");
     require(!wait(features,[&] { features.syncFile(202); }) && features.progressConflict(), "FB2 changes on both sides require explicit choice");
     fakeReader=ReaderFileState::Open;
@@ -1133,8 +1563,9 @@ int main(int argc, char **argv) {
     fakeReader=ReaderFileState::Closed;
     require(wait(features,[&] { features.resolveProgress(false); }) && fakePosition=="pbr:/word?page=0&offs=0", "server FB2 position maps back to native coordinates");
     require(wait(features,[&] { features.syncFile(202); }) &&
-            requests(root,"POST /api/v1/books/files/202/progress")==1, "applied FB2 position is acknowledged without echo");
-    require(features.detail().value("readingProgress",-1).toDouble()==63,
+            progressWrites(root,202)==1, "applied FB2 position is acknowledged without echo");
+    require(features.detail().value("readingProgress",-1).toDouble()==63 &&
+            requests(root,"GET /api/v1/reading-progress?bookId=1") > bookGets,
             "syncing another format retains the server percentage of the primary file");
     const auto formatScope=QFileInfo(fb2Path).absolutePath();
     for (const auto *key:{"201","202"})
@@ -1314,8 +1745,9 @@ int main(int argc, char **argv) {
     require(!wait(features, [&] { features.refreshDetail(); }) && features.detail()["description"].toString().contains("Аннотация"),
             "failed detail refresh preserves known metadata and downloaded actions");
     write(fault, "");
-    require((features.configure("https://books.example.test", "other") && waitForLibrary(features)) && !features.detailVisible() && features.collections().isEmpty() && features.books().isEmpty(),
-            "account change clears details, collections and file selection context");
+    require(features.configure("https://books.example.test", "other") && waitForLibrary(features) &&
+            features.offlineOnly() && !features.detailVisible() && features.collections().isEmpty() && features.books().isEmpty(),
+            "account change returns to Downloads and clears details, collections and file selection context");
     const QString coverRoot=root+"/cover-limit-check";
     const QString coverKey=QString::fromLatin1(QCryptographicHash::hash((endpoint.toString()+"\n").toUtf8(),QCryptographicHash::Sha256).toHex().left(24));
     const QString coverScope=coverRoot+"/"+coverKey;
@@ -1327,8 +1759,8 @@ int main(int argc, char **argv) {
     }
     write(coverScope+"/cover-index.json",QJsonDocument(manyVersions).toJson());
     Client boundedCache(endpoint,coverRoot,nullptr,false); require(waitForLibrary(boundedCache),"registry snapshot loaded");
-    require(QDir(coverScope).entryList({"cover-*.png"},QDir::Files).size()==64,
-            "restart bounds transient cover cache to 64 files");
+    require(waitUntil([&] { return QDir(coverScope).entryList({"cover-*.png"},QDir::Files).size()==64; }),
+            "restart bounds transient cover cache to 64 files after deferred maintenance");
     // First-download restoration waits for native registration and never uploads.
     for (int scenario=0;scenario<6;++scenario) {
         Client restore(endpoint,root+"/restore-"+QString::number(scenario)); require(waitForLibrary(restore),"registry snapshot loaded");
@@ -1339,7 +1771,7 @@ int main(int argc, char **argv) {
         const QString initial=scenario==0 ? "pbr:/page?page=0" : scenario==4 ? "pbr:/word?page=0&offs=0" : scenario==5 ? "pbr:/page?page=1" : "";
         fakePosition=initial; appliedCfi.clear(); indexed=false;
         fakeReader=scenario==2 ? ReaderFileState::Open : ReaderFileState::Closed;
-        const int before=requests(root,"POST /api/v1/books/files/202/progress");
+        const int before=progressWrites(root,202);
         write(fault,"fb2_restore");
         afterScan=[&] {
             if (scenario!=1) QTimer::singleShot(500,&restore,[] { indexed=true; });
@@ -1347,7 +1779,7 @@ int main(int argc, char **argv) {
         };
         require(wait(restore,[&] { restore.downloadSelected(); }),"download remains successful even when restoration needs attention");
         afterScan={};
-        require(!restore.localFile(0).isEmpty() && requests(root,"POST /api/v1/books/files/202/progress")==before,
+        require(!restore.localFile(0).isEmpty() && progressWrites(root,202)==before,
                 "automatic restore retains original FB2 and never uploads progress");
         if (scenario==0) {
             require(appliedCfi=="epubcfi(/6/2!/4/2/4/1:4)" && fakePosition=="pbr:/word?page=0&offs=21",
@@ -1363,7 +1795,7 @@ int main(int argc, char **argv) {
     {
         Client chars(endpoint,root+"/char-sync"); require(waitForLibrary(chars),"registry snapshot loaded");
         const auto cfiAt=[](int n) { return QString("pbr:/webkit?##epubcfi(/6/2!/4/%1/1)").arg(n); };
-        const auto posts=[&](int id) { return requests(root,QString("POST /api/v1/books/files/%1/progress").arg(id)); };
+        const auto writesForFile=[&](int id) { return progressWrites(root,id); };
         fakeReader=ReaderFileState::Closed; fakeProfile="default"; indexed=true; applyAllowed=true; blockedPath.clear();
         fakePosition=cfiAt(62); write(fault,"progress_at_62");
         require(wait(chars,[&] { chars.login(chars.server(),"demo","demo"); }) && wait(chars,[&] { chars.showDownloaded(false); }) &&
@@ -1379,38 +1811,38 @@ int main(int argc, char **argv) {
         };
         agree();
         const auto agreedProgress=progressOf(101);
-        const int completedPosts=posts(101), completedGets=requests(root,"GET /api/v1/books/files/101/progress");
+        const int completedPuts=writesForFile(101), completedGets=requests(root,"GET /api/v1/reading-progress?fileId=101");
         const auto completedApplied=appliedCfi;
         write(fault,"completed_without_cfi"); fakePosition=cfiAt(14); fakeCompleted=true;
         require(wait(chars,[&] { chars.syncFile(101); }) && stateOf(101)=="synced" &&
                 chars.status()==uiMessage("book_is_marked_as_read_on_both").text() &&
                 chars.books().first().toMap()["readStatus"].toMap()["status"]=="read" &&
-                progressOf(101)==agreedProgress && posts(101)==completedPosts && appliedCfi==completedApplied && fakePosition==cfiAt(14),
+                progressOf(101)==agreedProgress && writesForFile(101)==completedPuts && appliedCfi==completedApplied && fakePosition==cfiAt(14),
                 "matching read statuses succeed without a server CFI or changes to the positions or baseline");
         write(fault,"completed_without_progress"); fakePosition="pbr:/page?page=0";
         require(wait(chars,[&] { chars.syncFile(101); }) && stateOf(101)=="synced" &&
-                requests(root,"GET /api/v1/books/files/101/progress")==completedGets && posts(101)==completedPosts &&
+                requests(root,"GET /api/v1/reading-progress?fileId=101")==completedGets && writesForFile(101)==completedPuts &&
                 appliedCfi==completedApplied && fakePosition=="pbr:/page?page=0",
                 "matching read statuses succeed when BookOrbit has no progress and PocketBook has a placeholder position");
         write(fault,"completed_without_cfi"); fakePosition=cfiAt(14); fakeCompleted=false;
-        require(!wait(chars,[&] { chars.syncFile(101); }) && stateOf(101)=="position" && posts(101)==completedPosts,
+        require(!wait(chars,[&] { chars.syncFile(101); }) && stateOf(101)=="position" && writesForFile(101)==completedPuts,
                 "a book marked read only in BookOrbit still requires an exact position");
         // Exact CFI is absent but the percentage is not zero: no automatic direction is safe.
         write(fault,"progress_without_cfi"); fakeCompleted=true;
-        auto beforeNoCfi=progressOf(101); QString appliedBefore=appliedCfi; int postsBefore=posts(101);
+        auto beforeNoCfi=progressOf(101); QString appliedBefore=appliedCfi; int putsBefore=writesForFile(101);
         require(!wait(chars,[&] { chars.syncFile(101); }) && chars.status()==uiMessage("the_server_has_progress_without_an_exact_cfi_automatic_sync_is_n_df1162").text() &&
-                posts(101)==postsBefore && appliedCfi==appliedBefore && fakePosition==cfiAt(14) && !chars.progressConflict() && progressOf(101)==beforeNoCfi,
+                writesForFile(101)==putsBefore && appliedCfi==appliedBefore && fakePosition==cfiAt(14) && !chars.progressConflict() && progressOf(101)==beforeNoCfi,
                 "reader-only completion does not bypass the protection for server progress without a CFI");
         fakeCompleted=false;
         // Local changed, server unchanged since baseline, but the server record holds positionSeconds: upload must stop.
         write(fault,"progress_at_62_seconds"); fakePosition=cfiAt(10);
-        beforeNoCfi=progressOf(101); postsBefore=posts(101);
+        beforeNoCfi=progressOf(101); putsBefore=writesForFile(101);
         require(!wait(chars,[&] { chars.syncFile(101); }) && chars.status()==uiMessage("the_server_record_contains_other_reading_coordinates_upload_stop_23d8ab").text() &&
-                posts(101)==postsBefore && !chars.progressConflict() && progressOf(101)==beforeNoCfi,
-                "other server coordinates stop an automatic upload without POST or journal change");
+                writesForFile(101)==putsBefore && !chars.progressConflict() && progressOf(101)==beforeNoCfi,
+                "other server coordinates stop an automatic upload without PUT or journal change");
         // Both sides changed: the dialog forbids choosing local and an explicit local choice is refused too.
         write(fault,"progress_at_82_seconds");
-        require(!wait(chars,[&] { chars.syncFile(101); }) && chars.progressConflict() && chars.conflictPositions().size()==2 && posts(101)==postsBefore,
+        require(!wait(chars,[&] { chars.syncFile(101); }) && chars.progressConflict() && chars.conflictPositions().size()==2 && writesForFile(101)==putsBefore,
                 "other server coordinates plus two changed sides open the conflict dialog");
         for (const auto &entry:chars.conflictPositions()) {
             const auto choice=entry.toMap();
@@ -1420,19 +1852,19 @@ int main(int argc, char **argv) {
             else require(choice["canUse"].toBool() && choice["notice"].toString().isEmpty(), "server choice stays usable");
         }
         require(!wait(chars,[&] { chars.resolveProgress(true); }) && chars.status()==uiMessage("the_server_record_contains_other_reading_coordinates_upload_stop_23d8ab").text() &&
-                posts(101)==postsBefore, "explicit local choice cannot erase other server coordinates");
+                writesForFile(101)==putsBefore, "explicit local choice cannot erase other server coordinates");
         chars.dismissConflict();
-        // After a POST the confirming GET reports another CFI: the baseline must not advance to the uploaded one.
+        // After a PUT the confirming GET reports another CFI: the baseline must not advance to the uploaded one.
         agree();
-        fakePosition=cfiAt(10); write(fault,"confirm_changed"); postsBefore=posts(101);
+        fakePosition=cfiAt(10); write(fault,"confirm_changed"); putsBefore=writesForFile(101);
         require(!wait(chars,[&] { chars.syncFile(101); }) && chars.status()==uiMessage("the_server_position_changed_after_upload_check_again").text() &&
-                posts(101)==postsBefore+1 && progressOf(101)["localBase"]==nativeCfi(cfiAt(62)) && progressOf(101)["outgoing"].toObject()["cfi"]==nativeCfi(cfiAt(10)) &&
+                writesForFile(101)==putsBefore+1 && progressOf(101)["localBase"]==nativeCfi(cfiAt(62)) && progressOf(101)["outgoing"].toObject()["cfi"]==nativeCfi(cfiAt(10)) &&
                 stateOf(101)=="uncertain", "changed confirmation keeps the old baseline and the journaled upload");
-        // Batch: a conflict is stored for both books without any POST and without opening the dialog.
+        // Batch: a conflict is stored for both books without any PUT and without opening the dialog.
         agree();
-        write(fault,"progress_at_82"); fakePosition=cfiAt(10); postsBefore=posts(101); const int otherPosts=posts(102);
+        write(fault,"progress_at_82"); fakePosition=cfiAt(10); putsBefore=writesForFile(101); const int otherPuts=writesForFile(102);
         wait(chars,[&] { chars.syncAll(); });
-        require(!chars.progressConflict() && posts(101)==postsBefore && posts(102)==otherPosts, "batch conflict sends nothing and shows no blocking dialog");
+        require(!chars.progressConflict() && writesForFile(101)==putsBefore && writesForFile(102)==otherPuts, "batch conflict sends nothing and shows no blocking dialog");
         for (const int id:{101,102}) {
             const auto progress=progressOf(id);
             require(progress["conflictLocal"]==nativeCfi(cfiAt(10)) && progress["conflictRemote"].toObject()["cfi"].toString()==QString("epubcfi(/6/2!/4/82/1)") &&
@@ -1440,10 +1872,15 @@ int main(int argc, char **argv) {
         }
         write(fault,"completed_without_cfi"); fakePosition=cfiAt(82); fakeCompleted=true;
         require(wait(chars,[&] { chars.syncAll(); }) && stateOf(101)=="synced" && stateOf(102)=="synced" &&
-                progressOf(101)==agreedProgress && posts(101)==postsBefore && posts(102)==otherPosts,
+                progressOf(101)==agreedProgress && writesForFile(101)==putsBefore && writesForFile(102)==otherPuts,
                 "batch recognizes a completed book, clears its old conflict and keeps its last confirmed positions");
         fakeCompleted=false;
+        agree();
+        checkStoppedBatch(chars, root, fault);
         write(fault,"");
     }
+    checkCatalogPersistence(endpoint, root, fault);
+    checkBookFiles(endpoint, root, fault);
+    checkCatalog313(endpoint, root, fault);
     std::puts("PASS: stage 3 client checks");
 }

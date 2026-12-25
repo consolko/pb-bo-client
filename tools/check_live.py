@@ -7,6 +7,7 @@ import argparse
 import getpass
 import hashlib
 import json
+import re
 from pathlib import Path
 import shlex
 import ssl
@@ -59,12 +60,20 @@ def main():
     token, refresh = auth['accessToken'], auth['refreshToken']
     report = {'server': args.server, 'bookId': args.book_id, 'loginFields': sorted(auth)}
     try:
+        info = request('app-info')
+        version = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)(-[\w.-]+)?(?:\+[\w.-]+)?', info['version'])
+        assert version and 'reading-progress' in info['features']
+        number = tuple(map(int, version.group(1, 2, 3)))
+        assert number > (3, 13, 0) or (number == (3, 13, 0) and not version.group(4))
+        report['version'] = info['version']
         page = request('books/query', {'sort': [], 'pagination': {'page': 0, 'size': 10}, 'q': ''})
         book = next(b for b in page['items'] if b['id'] == args.book_id)
         file = next(f for f in book['files'] if f['format'] == 'epub' and f['role'] == 'primary')
         report.update(total=page['total'], book=book, fileId=file['id'])
-        progress_path = f"books/files/{file['id']}/progress"
+        progress_path = f"reading-progress?fileId={file['id']}"
         report['progressBefore'] = request(progress_path)
+        item, = report['progressBefore']['items']
+        assert item['fileId'] == file['id']
         raw = request(f"books/files/{file['id']}/download", raw=True)
         report.update(bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
         assert len(raw) == file['sizeBytes'] and raw.startswith(b'PK\x03\x04')

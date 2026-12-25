@@ -9,6 +9,7 @@
 #include "file_executor.h"
 #include "i18n.h"
 class Client;
+namespace Ota { struct InstallResult; }
 
 class UpdateManager : public QObject {
     Q_OBJECT
@@ -23,7 +24,7 @@ class UpdateManager : public QObject {
     Q_PROPERTY(bool automatic READ automatic WRITE setAutomatic NOTIFY changed)
     Q_PROPERTY(bool canInstall READ canInstall NOTIFY changed)
 public:
-    UpdateManager(Client *client, QString root, QString executable, QObject *parent=nullptr);
+    UpdateManager(FileExecutor &executor, Client *client, QString root, QString executable, QObject *parent=nullptr);
     ~UpdateManager() override;
     QString version() const;
     QString availableVersion() const { return candidateVersion; }
@@ -47,7 +48,9 @@ signals:
     void changed();
     void startupCommitted();
 private:
+#if defined(BOOKORBIT_TEST_HTTP) || defined(BOOKORBIT_CHECK_ACCESS)
     friend struct UpdateManagerCheck;
+#endif
     void checkRelease(bool manual);
     void fail(const UiMessage &error);
     bool allowed(const QUrl &url) const;
@@ -55,9 +58,12 @@ private:
     void downloadZip(QUrl url,int redirects=5);
     void beginDownload();
     void verifyArchive();
+    bool startRequest(int timeoutMs);
+    void stopPending();
     void discardAttempt();
     void recoverAttempts();
     void installPrepared(bool confirmOnly);
+    void installationFinished(const Ota::InstallResult &result);
     bool persist();
     bool persistCache();
     QJsonObject normalizeRelease(const QJsonObject &release) const;
@@ -65,6 +71,7 @@ private:
     void receiveRelease(QByteArray data,int code,const QString &etag);
     void trace(const QString &event, QJsonObject fields={});
     void traceContext();
+    FileExecutor &files;
     Client *client;
     FileCancellation fileTask;
     QString attemptDir;
@@ -74,7 +81,7 @@ private:
     QJsonObject settings,cache,prepared;
     QNetworkAccessManager network;
     QPointer<QNetworkReply> active;
-    QTimer totalDeadline;
+    QTimer totalDeadline,automaticTimer;
     qint64 archiveSize=0;
     double fraction=0;
     int generation=0;

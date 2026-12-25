@@ -1,72 +1,41 @@
 #pragma once
 #include <QObject>
-#include <QElapsedTimer>
+#include "diagnostic_log.h"
+#include "catalog.h"
+#include "download_registry.h"
+#include "download_job.h"
+#include "progress_sync_job.h"
+#include "library_verification_job.h"
+#include "sync_batch.h"
 #include "i18n.h"
 #include "device.h"
 #include "progress.h"
 #include "covers.h"
-#include <QSslConfiguration>
+#include "file_executor.h"
+#include "bookorbit_session.h"
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QNetworkAccessManager>
 #include <QUrl>
 #include <QPointer>
-#include <QNetworkReply>
 #include <QVariantList>
 #include <QHash>
 #include <QSet>
-#include <QAbstractListModel>
-#include <QSortFilterProxyModel>
+#include "library_projection.h"
 #include <functional>
+#include <memory>
+#include <variant>
 
-class UpdateManager;
-class LibraryModel : public QAbstractListModel {
-    Q_OBJECT
-    struct Row { int id; QVariantMap value; };
-    QList<Row> rows;
-    QHash<int,int> positions;
-    mutable QVariantList cachedSnapshot;
-    mutable bool snapshotDirty=true;
-    void indexRows(int first,int last);
-public:
-    using QAbstractListModel::QAbstractListModel;
-    int rowCount(const QModelIndex &parent={}) const override { return parent.isValid() ? 0 : rows.size(); }
-    QVariant data(const QModelIndex &index,int role) const override;
-    QHash<int,QByteArray> roleNames() const override;
-    QVariantList snapshot() const;
-    Q_INVOKABLE int rowFor(int bookId) const;
-    Q_INVOKABLE int idAt(int row) const { return row>=0 && row<rows.size() ? rows[row].id : 0; }
-    void update(int row,const QVariantMap &value);
-    void insert(int row,const QVariantMap &value);
-    void remove(int row);
-    void move(int from,int to);
-    void replace(const QVariantList &values,bool reset);
 #ifdef BOOKORBIT_TEST_HTTP
-    mutable quint64 lookups=0,indexVisits=0,sequenceVisits=0,snapshots=0;
+struct PresentationWork {
+    quint64 libraryBuilds=0, librarySorts=0, localFileChecks=0, syncBuilds=0, syncSorts=0;
+    quint64 recordWrites=0, metadataVisits=0, bookUpdates=0, syncUpdates=0;
+    quint64 uploadPreparations=0,remotePreparations=0,conflictPreviews=0;
+    quint64 modelLookups=0,modelIndexVisits=0,modelSequenceVisits=0,modelSnapshots=0;
+    quint64 indexBuilds=0,indexVisits=0,recentPasses=0,recentVisits=0,syncReconciliations=0,syncSnapshots=0,coverDecodes=0;
+    bool operator==(const PresentationWork &) const = default;
+};
 #endif
-};
-class SyncModel : public QAbstractListModel {
-    Q_OBJECT
-    QList<QVariantMap> rows;
-    QHash<QString,int> positions;
-public:
-    using QAbstractListModel::QAbstractListModel;
-    enum Role { Key=Qt::UserRole+1,Title,Author,State,Label,Group,Files,SortKey,Data };
-    int rowCount(const QModelIndex &parent={}) const override { return parent.isValid() ? 0 : rows.size(); }
-    QVariant data(const QModelIndex &index,int role) const override;
-    QHash<int,QByteArray> roleNames() const override;
-    QVariantMap get(const QString &key) const;
-    void put(const QString &key,const QVariantMap &value);
-    void replace(const QList<QVariantMap> &values);
-};
-class SyncProxy : public QSortFilterProxyModel {
-    QString group="all";
-    bool lessThan(const QModelIndex &a,const QModelIndex &b) const override;
-public:
-    explicit SyncProxy(QObject *parent=nullptr);
-    QString filter() const { return group; }
-    void setFilter(const QString &value);
-};
+
 class Client : public QObject {
     Q_OBJECT
     Q_PROPERTY(QStringList languageCodes READ languageCodes CONSTANT)
@@ -89,10 +58,7 @@ class Client : public QObject {
     Q_PROPERTY(QVariantMap feedback READ feedback NOTIFY feedbackChanged)
     Q_PROPERTY(QVariantMap syncBatch READ syncBatch NOTIFY syncBatchChanged)
     Q_PROPERTY(QString localQuery READ localQuery NOTIFY libraryChanged)
-    Q_PROPERTY(QString localSort READ localSort NOTIFY libraryChanged)
     Q_PROPERTY(QString catalogQuery READ catalogQuery NOTIFY catalogChanged)
-    Q_PROPERTY(QVariantMap recentBook READ recentBook NOTIFY libraryChanged)
-    Q_PROPERTY(bool historyAvailable READ historyAvailable NOTIFY libraryChanged)
     Q_PROPERTY(QString status READ status NOTIFY feedbackChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY operationChanged)
     Q_PROPERTY(bool libraryLoading READ libraryLoading NOTIFY libraryLoadingChanged)
@@ -109,6 +75,7 @@ class Client : public QObject {
     Q_PROPERTY(bool downloadCancellable READ downloadCancellable NOTIFY operationChanged)
     Q_PROPERTY(bool verifyingLibrary READ verifyingLibrary NOTIFY operationChanged)
     Q_PROPERTY(bool canRetry READ canRetry NOTIFY operationChanged)
+    Q_PROPERTY(QString storageRoot READ storageRoot CONSTANT)
     Q_PROPERTY(QString downloadDirectory READ downloadDirectory NOTIFY settingsChanged)
     Q_PROPERTY(QString diagnosticError READ diagnosticError NOTIFY settingsChanged)
     Q_PROPERTY(bool diagnosticLogging READ diagnosticLogging NOTIFY settingsChanged)
@@ -117,6 +84,7 @@ class Client : public QObject {
     Q_PROPERTY(QString sessionWarning READ sessionWarning NOTIFY connectionChanged)
 public:
     Client(QUrl server, QString root, QObject *parent = nullptr, bool restoreAccount = true);
+    Client(FileExecutor &executor, QUrl server, QString root, QObject *parent = nullptr, bool restoreAccount = true);
     bool prepareUpdate();
     void cancelUpdate();
     QStringList languageCodes() const { return interfaceLanguages().keys(); }
@@ -127,12 +95,12 @@ public:
     QVariantList books() const;
     QAbstractItemModel *bookModel() const;
     QVariantMap detail() const;
-    bool detailVisible() const { return !detailBook.isEmpty(); }
-    QVariantList collections() const { return collectionItems.toVariantList(); }
-    bool collectionsView() const { return collectionList; }
-    int collectionId() const { return activeCollection; }
-    QString collectionName() const { return activeCollectionName; }
-    Q_INVOKABLE void showCollections();
+    bool detailVisible() const { return catalog.detailVisible(); }
+    QVariantList collections() const { return catalog.collections(); }
+    bool collectionsView() const { return catalog.collectionsView(); }
+    int collectionId() const { return catalog.collectionId(); }
+    QString collectionName() const { return catalog.collectionName(); }
+    void showCollections();
     Q_INVOKABLE void showCollectionList();
     Q_INVOKABLE void openCollection(int id, const QString &name, double catalogOffset = 0, double detailOffset = 0,
                                    const QVariantMap &navigation = {});
@@ -144,14 +112,14 @@ public:
     Q_INVOKABLE void downloadSelected();
     Q_INVOKABLE void openSelected(bool applyIncoming = true);
     Q_INVOKABLE void syncSelected();
-    bool progressConflict() const { return !syncingAll && !conflictId.isEmpty(); }
+    bool progressConflict() const { return !batch.syncing() && !conflictId.isEmpty(); }
     QString conflictDescription() const { return conflictMessage; }
     QVariantList conflictPositions() const { return positionChoices; }
     int conflictRevision() const { return positionRevision; }
     QVariantList syncBooks() const;
     QVariantMap syncSummary() const;
     QAbstractItemModel *syncModel() const;
-    QString syncFilter() const { return syncView.filter(); }
+    QString syncFilter() const { return projection.syncFilter(); }
     void setSyncFilter(const QString &value);
     Q_INVOKABLE QVariantMap syncBookDetails(const QString &key) const;
     Q_INVOKABLE void syncFile(int fileId);
@@ -161,7 +129,7 @@ public:
     Q_INVOKABLE void syncAll();
     Q_INVOKABLE void verifyLibrary();
     Q_INVOKABLE void cancelLibraryVerification();
-    bool verifyingLibrary() const { return checkingLibrary; }
+    bool verifyingLibrary() const { return batch.verifying(); }
     Q_INVOKABLE void resolveProgress(bool useLocal);
     Q_INVOKABLE void dismissConflict();
     QVariantMap feedback() const;
@@ -170,44 +138,48 @@ public:
     Q_INVOKABLE void stopSyncAfterCurrent();
     QString localQuery() const { return libraryQuery; }
     QString localSort() const { return librarySort; }
-    QString catalogQuery() const { return committedQuery; }
+    QString catalogQuery() const { return catalog.query(); }
     Q_INVOKABLE void searchDownloaded(const QString &query);
-    Q_INVOKABLE void setLocalSort(const QString &sort);
+    void setLocalSort(const QString &sort);
     Q_INVOKABLE void refreshRecents();
     QVariantMap recentBook() const;
     bool historyAvailable() const { return nativeRecents.available; }
     Q_INVOKABLE void openFile(int fileId, bool applyIncoming=false);
     QString status() const { return message.text(); }
-    bool busy() const { return working || conflictPreparing || registryLoading; }
-    bool libraryLoading() const { return registryLoading; }
-    bool authenticated() const { return !token.isEmpty(); }
-    int page() const { return currentPage; }
+    bool busy() const { return updateLocked || working || conflictPreparing || registry.loading(); }
+    bool libraryLoading() const { return registry.loading(); }
+    bool authenticated() const { return session.authenticated(); }
+    int page() const { return catalog.page(); }
     int catalogPageSize() const;
-    int total() const { return count; }
+    int total() const { return catalog.total(); }
     int coverRevision() const { return covers.revision(); }
     Q_INVOKABLE QString coverUrl(int bookId) const { return covers.url(bookId); }
-    QString server() const { return endpoint.toString(); }
-    QString username() const { return user; }
+    QString server() const { return session.endpointUrl().toString(); }
+    QString username() const { return session.username(); }
     QStringList accounts() const;
-    bool offlineOnly() const { return localView; }
-    bool downloading() const { return fileDownloading || !activeDownload.isNull(); }
-    bool downloadCancellable() const { return downloading() && !committingDownload; }
-    bool canRetry() const { return !busy() && authenticated() && retryKind != 0; }
+    bool offlineOnly() const { return catalog.localView(); }
+    bool downloading() const { return bool(downloadJob); }
+    bool downloadCancellable() const { return downloadJob && downloadJob->cancellable(); }
+    bool canRetry() const { return !busy() && authenticated() && !std::holds_alternative<std::monostate>(retryCommand); }
+    static QString storageRoot() { return RegistryStorage::storageRoot(); }
     QString downloadDirectory() const;
     bool diagnosticLogging() const { return diagnostics; }
     QString diagnosticLogPath() const;
     QString diagnosticError() const { return logError.text(); }
     void logDiagnostic(const QString &event, QJsonObject fields = {});
-    bool hasSavedSession() const { return sessionStored; }
-    QString sessionWarning() const { return sessionNotice.text(); }
+    bool hasSavedSession() const { return session.sessionStored(); }
+    QString sessionWarning() const {
+        const auto notice = session.sessionNotice();
+        return notice.isEmpty() ? session.progressWarning().text() : notice.text();
+    }
     Q_INVOKABLE QVariantList directories(const QString &path) const;
     Q_INVOKABLE bool setDownloadDirectory(const QString &path);
     Q_INVOKABLE bool setDiagnosticLogging(bool enabled);
-    Q_INVOKABLE bool configure(const QString &server, const QString &username);
+    bool configure(const QString &server, const QString &username);
     Q_INVOKABLE void selectAccount(int index);
     Q_INVOKABLE void logout();
     Q_INVOKABLE void selectTab(int tab);
-    Q_INVOKABLE void showDownloaded(bool value);
+    void showDownloaded(bool value);
     Q_INVOKABLE void cancelDownload();
     Q_INVOKABLE void retry();
     Q_INVOKABLE void login(const QString &server, const QString &username, const QString &password);
@@ -215,25 +187,17 @@ public:
     Q_INVOKABLE void restoreSession();
     Q_INVOKABLE void refresh(int page = 0, const QString &query = {});
     Q_INVOKABLE void download(int index);
-    Q_INVOKABLE void open(int index, bool applyIncoming = true);
+    void open(int index, bool applyIncoming = true);
     QString localFile(int index) const;
 #ifdef BOOKORBIT_TEST_HTTP
-    struct PresentationWork {
-        quint64 libraryBuilds=0, librarySorts=0, localFileChecks=0, syncBuilds=0, syncSorts=0;
-        quint64 recordWrites=0, metadataVisits=0, bookUpdates=0, syncUpdates=0;
-        quint64 uploadPreparations=0,remotePreparations=0,conflictPreviews=0;
-        quint64 modelLookups=0,modelIndexVisits=0,modelSequenceVisits=0,modelSnapshots=0;
-        quint64 indexBuilds=0,indexVisits=0,recentPasses=0,recentVisits=0,syncReconciliations=0,syncSnapshots=0,coverDecodes=0;
-        bool operator==(const PresentationWork &) const = default;
-    };
+    using PresentationWork = ::PresentationWork;
     PresentationWork presentationWork() const {
         auto result=presentationCounters; result.coverDecodes=covers.decodes->load();
-        result.modelLookups=libraryModel.lookups; result.modelIndexVisits=libraryModel.indexVisits;
-        result.modelSequenceVisits=libraryModel.sequenceVisits; result.modelSnapshots=libraryModel.snapshots;
+        projection.addModelCounters(result);
         return result;
     }
     void resetPresentationWork() const {
-        presentationCounters={}; *covers.decodes=0; libraryModel.lookups=libraryModel.indexVisits=libraryModel.sequenceVisits=libraryModel.snapshots=0;
+        presentationCounters={}; *covers.decodes=0; projection.resetModelCounters();
     }
 #endif
 signals:
@@ -261,60 +225,34 @@ signals:
     void coversChanged();
     void completed(const QString &operation, bool success);
 private:
-    friend class UpdateManager;
+#if defined(BOOKORBIT_TEST_HTTP) || defined(BOOKORBIT_CHECK_ACCESS)
     friend struct ClientWorkerCheck;
-    FileExecutor files;
-    FileCancellation fileTask,recentsTask,conflictTask,cleanupTask,registryTask;
-    bool registryLoading=false,committingDownload=false;
-    quint64 recordsRevision=0;
+#endif
+    Client(FileExecutor *executor, QUrl server, QString root, QObject *parent, bool restoreAccount);
+    // Standalone clients own their worker. In the app, the shared worker
+    // outlives both the client and the update manager.
+    std::unique_ptr<FileExecutor> ownedFiles;
+    FileExecutor &files;
+    DownloadRegistry registry;
+    FileCancellation fileTask,recentsTask,conflictTask;
     std::function<void()> recordsReady;
-    quint64 fileGeneration=0,accountGeneration=0,recentsGeneration=0,conflictGeneration=0,cleanupGeneration=0;
-    bool fileDownloading=false,conflictPreparing=false,cleanupPending=false;
-    bool restoringDownload=false;
-    void restoreDownloadedProgress(const QString &id, int attempts=20);
-    enum class CleanupState { Idle, Running, Completed, Cancelled };
-    CleanupState cleanupState=CleanupState::Idle;
-    void cancelCleanup();
-    struct FileContext { quint64 generation,account; QString id,path,profile; QJsonObject record; };
-    struct CleanupProof { FileStamp stamp; bool valid=false; };
-    QMap<QString,CleanupProof> cleanupProofs;
-    QSet<QString> blockedTransfers;
-    QMap<QString,std::pair<FileStamp,FileStamp>> durableRecordStamps;
+    quint64 fileGeneration=0,recentsGeneration=0,conflictGeneration=0;
+    bool conflictPreparing=false;
+    struct FileContext { quint64 generation,account; QString id,path,profile; QJsonObject record; quint64 revision; };
     FileContext fileContext(const QString &id,const QString &path) const;
     bool acceptFileContext(const FileContext &context,const FileStamp &stamp={});
     void startFileOperation();
     using LocalFiles = QHash<int, QString>;
-    struct LibraryRow { QJsonObject book; QVariantMap summary,recent; QString search; };
-    mutable QList<LibraryRow> libraryRows;
-    mutable LibraryModel libraryModel;
-    mutable bool modelObserved=false, syncObserved=false, preservingLibraryAnchor=false;
-    mutable QHash<int,int> libraryIndex;
-    mutable QSet<int> changedBooks;
-    mutable LocalFiles libraryFiles,syncFiles;
-    LocalFiles knownFiles;
-    mutable QVariantMap libraryRecent, cachedSyncSummary;
-    mutable SyncModel syncRows;
-    mutable SyncProxy syncView;
-    mutable QSet<QString> changedSyncGroups;
-    mutable QSet<int> changedUnsupported,unsupportedBooks;
-    mutable bool libraryDirty=true, libraryOrderDirty=true, libraryFilterDirty=true, syncDirty=true;
-    bool libraryPending=false, syncPending=false, detailPending=false;
+    friend class LibraryProjection;
+    mutable LibraryProjection projection;
+    bool detailPending=false;
     QVariantList lastOperation;
-    void invalidateLibrary(bool data=true);
-    void invalidateSync();
-    void invalidateSyncBook(int bookId);
-    QVariantMap syncGroup(const QString &key) const;
+    void invalidateLibrary(bool data=true) { projection.invalidateLibrary(data); }
+    void invalidateSync() { projection.invalidateSync(); }
     void publishDataChanges();
     void notifyOperation();
-    void ensureLibrary() const;
-    void invalidateBook(int bookId,bool sync=true);
+    void invalidateBook(int bookId,bool sync=true) { projection.invalidateBook(bookId,sync); }
     QJsonObject localBook(int bookId) const;
-    LibraryRow libraryRow(QJsonObject book) const;
-    bool libraryLess(const LibraryRow &left,const LibraryRow &right) const;
-    bool libraryMatches(const LibraryRow &row) const;
-    void indexLibrary() const;
-    void updateRecent() const;
-    void storeRecord(const QString &id, const QJsonObject &record);
     void setSyncResult(const QString &id, const UiMessage &text);
     void clearSyncResult(const QString &id);
 #ifdef BOOKORBIT_TEST_HTTP
@@ -322,8 +260,6 @@ private:
 #endif
     bool updateLocked=false;
     UiMessage logError;
-    QElapsedTimer diagnosticClock;
-    qint64 diagnosticSequence=0;
     QVariantMap syncFileStatus(const QString &id, const QString &profile,LocalFiles *files=nullptr) const;
     void prepareConflict(const QString &id, const QString &local, const QJsonObject &remote, const QString &profile,const QVariantList &prepared={},const FileStamp &proof={});
     QVariantList conflictPreview;
@@ -331,26 +267,22 @@ private:
     QString conflictDigest;
     QVariantList positionChoices;
     int positionRevision = 0;
-    struct ProgressSync; struct PreparedSync;
-    void syncBook(const QString &id, int choice = 0);
-    void compareRemoteProgress(const ProgressSync &sync);
-    void applyProgressAction(const ProgressSync &sync,const PreparedSync &prepared);
-    bool readerChanged(const ProgressSync &sync,bool changed=false);
-    void saveConflict(const ProgressSync &sync,QJsonObject state,const QVariantList &choices={},const FileStamp &stamp={});
-    void fetchProgressBook(const FileContext &context,const std::function<void(const QJsonObject &,const QJsonArray &)> &callback);
-    void finishProgress(const QString &id, const QJsonObject &remote, const UiMessage &text);
-    void finishBookProgress(int bookId,const QJsonValue &readStatus,const QJsonValue &percentage,const UiMessage &text);
-    void verifyRemoteFile(const QString &id, bool renew = true);
-    void verifyBook(const QString &id);
+    void syncBook(QString id, PositionChoice choice = PositionChoice::Automatic);
+    void startSync(const QString &id, ProgressSyncJob::Origin origin, PositionChoice choice, UiMessage text,
+                   quint64 dialogGeneration);
+    void finishSync(const QString &id, ProgressSyncJob::Origin origin, ProgressSyncJob::Result result);
+    void verifyBook(const QString &id, UiMessage text);
+    void showJobMessage(UiMessage text);
+    void jobRefreshed(bool active);
+    void connectBatch();
+    void startBatch(SyncBatch::Kind kind);
     QString conflictId, conflictLocal, conflictMessage, conflictProfile;
-    QString syncingId;
-    QStringList syncQueue;
     QJsonObject syncResults;
     void beginFeedback(const QString &context, int bookId=0, int fileId=0);
     QString feedbackContext="catalog", feedbackResult="success", uiContext;
     int feedbackBookId=0, feedbackFileId=0;
     bool feedbackHidden=false;
-    QString libraryQuery, librarySort="recent", committedQuery;
+    QString libraryQuery, librarySort="recent";
     ReaderRecents nativeRecents;
     bool recentsRequested=false, recentsScheduled=false;
     bool recentsFull=false;
@@ -358,108 +290,58 @@ private:
     void refreshBookRecents(int bookId);
     void runRecents();
     QJsonObject recentFile(QJsonObject book, LocalFiles *files=nullptr) const;
-    bool syncingAll=false, syncStopRequested=false;
-    int syncCompleted=0;
-    bool checkingLibrary=false, verificationCancelled=false;
-    int syncCount=0, syncSucceeded=0;
-    int verificationDifferent=0, verificationErrors=0;
+    int batchBook = 0;
+    bool publishingResult = false;
     QJsonObject conflictRemote;
     bool ensureNetwork();
     using Callback = std::function<void(const QJsonObject &)>;
-    using ReplyCallback = std::function<void(QNetworkReply *, const QByteArray &)>;
-    QNetworkRequest request(const QString &path) const;
-    QNetworkReply *sendJsonRequest(const QString &path, const QJsonObject &payload, bool get, const ReplyCallback &callback);
-    UiMessage requestError(const QNetworkReply &reply, int code) const;
-    void jsonRequest(const QString &path, const QJsonObject &payload, const Callback &callback, bool renew = true, bool get = false, bool arrayResponse = false);
-    bool acceptCredentials(const QJsonObject &response);
+    enum class JsonOperation { Read, Book, Collections, CatalogQuery, Login };
+    void jsonRequest(JsonOperation operation, const QString &path, const QJsonObject &payload,
+                     const Callback &callback, bool allowRefresh = true, const Catalog::Current &current = {});
+    void publishCredentials();
     bool setCredentials(const QJsonObject &response);
     void startSessionRestore();
     void restoreSessionThen(const std::function<void()> &resume, const QString &context = "connection");
     void resetSessionRestore();
-    void loadStartupCatalog();
-    std::pair<UiMessage,bool> applyCatalogResponse(const QJsonObject &response, int targetPage, const QString &query, bool background);
-    void renewSession(const std::function<void()> &resume);
-    void finish(UiMessage text, bool success, const QString &operation, const QString &syncState = {},bool persistStatus=true);
-    bool saveRecord(const QString &id, const QJsonObject &record);
-    QJsonObject progressState(const QString &id,const QString &profile) const;
-    bool persistProgress(const QString &id,const QString &profile,QJsonObject state);
-    void saveProgressIntent(const QString &id,const QString &profile,QJsonObject state,const std::function<void()> &confirmed);
-    QString recordFile(const QString &id, const QJsonObject &record) const;
+    void connectCatalog();
+    void renewSession(const std::function<void()> &resume, const Catalog::Current &current = {});
+    void finish(UiMessage text, bool success, const QString &operation);
+    void setFeedback(UiMessage text, bool success);
+    void publishResult(const QString &operation, bool success, int recentBook, bool batchEnded=false);
     void loadRecords(bool startup=false);
-    void cleanupBooks(const QString &verifiedFile = {});
     void cleanupCovers();
     QJsonArray visibleItems(bool applyQuery=true) const;
     QString localFile(const QJsonObject &book, LocalFiles *files=nullptr) const;
     void downloadBook(const QJsonObject &book, bool renew = true, bool refetch = false);
-    void transferBook(const QJsonObject &book, bool renew);
+    void finishDownload(DownloadJob::Result result, quint64 dialogGeneration);
     void openBook(const QJsonObject &book, bool applyIncoming);
     QJsonObject selectBookFile(QJsonObject book, LocalFiles *files=nullptr) const;
     QVariantMap bookSummary(const QJsonObject &book, LocalFiles *files=nullptr) const;
     QVariantMap fileSummary(const QJsonObject &book, LocalFiles *files=nullptr) const;
     void rememberFile(const QJsonObject &book);
-    QString pathFor(const QJsonObject &book) const;
     bool validDownloadDirectory(const QString &path) const;
-    bool saveSession();
     void clearCredentials();
     void invalidateSession();
     void logEvent(const QString &event, int code = 0, int http = 0);
-    QNetworkAccessManager network;
-    CoverCache covers{network,files,[this](const QString &path) { return request(path); }};
-    // shortcut: a CA file added while running applies after the connection is selected again.
-    mutable QSslConfiguration ssl;
-    mutable QString sslHost;
-    QUrl endpoint;
+    BookOrbitSession session;
+    CoverCache covers{files, [this](const QString &path) { return session.get(path); }};
     QString languagePreference = "system";
-    QString rootDir, scopeDir, bookDirectory, user;
+    QString rootDir, bookDirectory;
+    DiagnosticLog diagnosticLog{rootDir};
     UiMessage message;
-    QByteArray token;
-    QString refreshToken;
-    UiMessage sessionNotice;
-    QPointer<QNetworkReply> sessionRestoreReply;
     std::function<void()> sessionRestoreResume;
     quint64 startupAccountGeneration = 0;
-    bool startupCatalogPending = false;
-    QJsonArray items;
-    QJsonArray collectionItems;
-    enum BrowseTab { DownloadsTab, CatalogTab, CollectionsTab };
-    struct BrowsePage {
-        QJsonArray items;
-        int page = 0, total = 0, collection = 0;
-        QString query, name;
-        bool loaded = false;
-    };
-    struct BrowseHistoryItem {
-        BrowseTab tab;
-        BrowsePage page;
-        QJsonObject detail;
-        UiMessage notice;
-        double catalogY, detailY;
-        QVariantMap navigation;
-    };
-    QList<BrowseHistoryItem> browseHistory;
-    BrowsePage catalogBrowsePage, collectionsBrowsePage;
-    bool pageLoaded = false, collectionListLoaded = false, browseRequested = false;
-    BrowseTab selectedTab() const;
-    BrowsePage currentBrowsePage() const;
-    void changeBrowsePage(BrowseTab tab, BrowsePage page, bool restore = true);
+    Catalog catalog{session,registry,covers};
     void clearNavigation();
-    void loadCollections();
-    QJsonObject detailBook, fileChoices;
-    UiMessage detailMessage;
-    QString activeCollectionName;
-    int activeCollection = 0, detailGeneration = 0;
-    bool collectionList = false;
-    QJsonObject downloads;
-    QHash<QString,FileStamp> savedRecordStamps;
-    QMap<int,QStringList> filesByBook;
-    void indexRecord(const QString &id, const QJsonObject &before, const QJsonObject &after);
+    QJsonObject fileChoices;
     QJsonArray savedAccounts;
-    QPointer<QNetworkReply> activeDownload;
-    QPointer<QNetworkReply> activeVerification;
-    QJsonObject retryBook;
-    QString retryQuery;
-    int retryPage = 0, retryKind = 0;
-    bool localView = false, cancelled = false, canCleanupBooks = false;
-    bool working = false, diagnostics = false, sessionStored = false;
-    int currentPage = 0, count = 0;
+    std::unique_ptr<DownloadJob> downloadJob;
+    SyncBatch batch{session, registry};
+    std::unique_ptr<ProgressSyncJob> progressJob;
+    std::unique_ptr<LibraryVerificationJob> verificationJob;
+    struct RetryCatalog {};
+    struct RetryDownload { QJsonObject book; };
+    using RetryCommand = std::variant<std::monostate, RetryCatalog, RetryDownload>;
+    RetryCommand retryCommand;
+    bool working = false, diagnostics = false;
 };

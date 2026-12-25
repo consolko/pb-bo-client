@@ -2,7 +2,6 @@
 #include "file_executor.h"
 #include <QJsonArray>
 #include <QJsonObject>
-#include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QPointer>
 #include <QSet>
@@ -14,8 +13,8 @@
 class CoverCache : public QObject {
     Q_OBJECT
 public:
-    using Request = std::function<QNetworkRequest(const QString &)>;
-    CoverCache(QNetworkAccessManager &network, FileExecutor &files, Request request);
+    using Get = std::function<QNetworkReply *(const QString &)>;
+    CoverCache(FileExecutor &files, Get get);
     void setScope(const QString &directory);
     QString url(int bookId) const;
     int revision() const { return version; }
@@ -31,13 +30,14 @@ signals:
     void drained();
     void networkUnavailable();
 private:
+#if defined(BOOKORBIT_TEST_HTTP) || defined(BOOKORBIT_CHECK_ACCESS)
     friend struct ClientWorkerCheck;
+#endif
     void fetchNext();
     void saveIndex();
     QString path(int bookId) const;
-    QNetworkAccessManager &network;
     FileExecutor &files;
-    Request request;
+    Get get;
     QString scope;
     QJsonObject versions, revisions;
     QList<std::pair<int,QString>> queue;

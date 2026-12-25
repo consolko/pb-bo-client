@@ -8,111 +8,22 @@
 #include <QFileInfo>
 #include <QCryptographicHash>
 #include <QXmlStreamReader>
-#include <sys/stat.h>
 #include <QDir>
 #include <QSaveFile>
-#include <fcntl.h>
-#include <unistd.h>
-#include <cerrno>
-#include <cstring>
 
-static bool ioFailure(QString *error,const QString &operation) {
-    if (error) *error=operation+": "+QString::fromLocal8Bit(std::strerror(errno));
-    return false;
-}
-bool syncDirectory(const QString &path,QString *error) {
-    const QFileInfo info(path);
-    if (!info.isDir() || info.isSymLink() || info.canonicalFilePath()!=info.absoluteFilePath()) {
-        if (error) *error="open_directory: unsafe directory";
-        return false;
-    }
-    const int fd=::open(QFile::encodeName(path),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
-    if (fd<0) return ioFailure(error,"open_directory");
-    const bool ok=::fsync(fd)==0;
-    if (!ok) ioFailure(error,"sync_directory");
-    ::close(fd); return ok;
-}
-FileCommitResult commitFile(QSaveFile &file) {
-    auto failed=[](const QString &detail) { return FileCommitResult{FileCommitState::FailedBeforeReplace,detail}; };
-    if (!file.flush()) return failed("flush: "+file.errorString());
-    if (::fsync(file.handle())!=0) return failed("sync_file: "+QString::fromLocal8Bit(std::strerror(errno)));
-    const auto parent=QFileInfo(file.fileName()).absolutePath();
-    const int dir=::open(QFile::encodeName(parent),O_RDONLY|O_DIRECTORY|O_CLOEXEC|O_NOFOLLOW);
-    if (dir<0) return failed("open_directory: "+QString::fromLocal8Bit(std::strerror(errno)));
-    if (!file.commit()) { ::close(dir); return failed("commit: "+file.errorString()); }
-    const bool ok=::fsync(dir)==0;
-    const QString detail=ok ? QString{} : "sync_directory: "+QString::fromLocal8Bit(std::strerror(errno));
-    ::close(dir);
-    return {ok ? FileCommitState::Complete : FileCommitState::ReplacedUnconfirmed,detail};
-}
-FileCommitResult saveDurable(const QString &path,const QByteArray &data) {
-    const QFileInfo info(path),parent(info.absolutePath());
-    if (info.isSymLink() || !parent.isDir() || parent.canonicalFilePath()!=parent.absoluteFilePath())
-        return {FileCommitState::FailedBeforeReplace,"save: unsafe path"};
-    QSaveFile file(path); file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly) || file.write(data)!=data.size())
-        return {FileCommitState::FailedBeforeReplace,"write: "+file.errorString()};
-    return commitFile(file);
-}
-bool confirmFile(const QString &path,QString *error) {
-    const auto before=fileStamp(path);
-    if (!before.valid) { if (error) *error="sync_file: unsafe file"; return false; }
-    const int fd=::open(QFile::encodeName(path),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-    if (fd<0) return ioFailure(error,"open_file");
-    const bool ok=::fsync(fd)==0;
-    if (!ok) ioFailure(error,"sync_file");
-    ::close(fd);
-    return ok && fileStamp(path)==before && syncDirectory(QFileInfo(path).absolutePath(),error);
-}
-FileCommitResult moveDurable(const QString &source,const QString &destination) {
-    if (!fileStamp(source).valid || QFileInfo::exists(destination) || QFileInfo(destination).isSymLink())
-        return {FileCommitState::FailedBeforeReplace,"rename: unsafe source or existing destination"};
-    if (::rename(QFile::encodeName(source),QFile::encodeName(destination))!=0)
-        return {FileCommitState::FailedBeforeReplace,"rename: "+QString::fromLocal8Bit(std::strerror(errno))};
-    QString error;
-    const bool ok=syncDirectory(QFileInfo(destination).absolutePath(),&error) && syncDirectory(QFileInfo(source).absolutePath(),&error);
-    return {ok ? FileCommitState::Complete : FileCommitState::ReplacedUnconfirmed,error};
-}
-bool makeDurableDirectory(const QString &path,QString *error) {
-    if (!QDir().mkpath(path)) { if (error) *error="create_directory: failed"; return false; }
-    // Account setup may have created ancestors before this transaction started.
-    struct stat device{}; if (::stat(QFile::encodeName(path),&device)!=0) return ioFailure(error,"stat_directory");
-    QString directory=path;
-    while (true) {
-        if (!syncDirectory(directory,error)) return false;
-        const auto parent=QFileInfo(directory).absolutePath(); struct stat next{};
-        if (parent==directory) break;
-        if (::stat(QFile::encodeName(parent),&next)!=0) return ioFailure(error,"stat_directory");
-        if (next.st_dev!=device.st_dev) break;
-        directory=parent;
-    }
-    return true;
-}
-
-FileStamp fileStamp(const QString &path) {
-    const QFileInfo info(path); struct stat state{};
-    if (!info.isFile() || info.isSymLink() || info.canonicalFilePath()!=info.absoluteFilePath() ||
-        ::stat(QFile::encodeName(path).constData(),&state)!=0) return {};
-#ifdef Q_OS_MACOS
-    const auto modified=state.st_mtimespec,changed=state.st_ctimespec;
-#else
-    const auto modified=state.st_mtim,changed=state.st_ctim;
-#endif
-    return {quint64(state.st_dev),quint64(state.st_ino),qint64(state.st_size),
-        qint64(modified.tv_sec)*1000000000+modified.tv_nsec,
-        qint64(changed.tv_sec)*1000000000+changed.tv_nsec,true};
-}
 QByteArray digestFile(const QString &path,const FileCancellation &cancel) {
     const auto before=fileStamp(path);
     QFile file(path); QCryptographicHash hash(QCryptographicHash::Sha256);
-    if (!before.valid || !file.open(QIODevice::ReadOnly)) return {};
+    if (!before.valid || !file.open(QIODevice::ReadOnly) || fileStamp(file.handle()) != before) return {};
     while (!file.atEnd()) {
         if (fileCancelled(cancel)) return {};
         const auto bytes=file.read(65536);
         if (bytes.isEmpty()) return {};
         hash.addData(bytes);
     }
-    return !fileCancelled(cancel) && fileStamp(path)==before ? hash.result().toHex() : QByteArray{};
+    if (fileCancelled(cancel) || file.error() != QFileDevice::NoError || fileStamp(file.handle()) != before ||
+        fileStamp(path) != before) return {};
+    return hash.result().toHex();
 }
 // shortcut: vfat keeps mtime to 2 s, so a same-size rewrite within 2 s of a check is not seen; explicit library verification always rereads.
 QByteArray cachedDigest(const QString &path,const FileCancellation &cancel) {
@@ -128,10 +39,11 @@ QByteArray cachedDigest(const QString &path,const FileCancellation &cancel) {
     return digest;
 }
 bool validContent(const QString &path,const QString &format,const FileCancellation &cancel) {
+    if (fileCancelled(cancel)) return false;
+    if (format=="epub" || format=="kepub") return validEpub(path) && !fileCancelled(cancel);
     QFile file(path);
-    if (fileCancelled(cancel) || !file.open(QIODevice::ReadOnly)) return false;
+    if (!file.open(QIODevice::ReadOnly)) return false;
     const auto head=file.peek(1024);
-    if (format=="epub" || format=="kepub") return validEpub(path);
     if (format=="docx" || format=="cbz") return head.startsWith(QByteArray("PK\003\004",4));
     if (format=="pdf") return head.startsWith("%PDF-");
     if (format=="djvu") return head.startsWith("AT&TFORM");

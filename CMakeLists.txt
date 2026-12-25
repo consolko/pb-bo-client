@@ -10,8 +10,32 @@ if(NOT BO_KEY_LENGTH EQUAL 64 OR NOT BOOKORBIT_UPDATE_PUBLIC_KEY MATCHES "^[a-f0
   message(FATAL_ERROR "The release public key must contain 32 bytes in lowercase hex")
 endif()
 add_compile_definitions(BOOKORBIT_VERSION="${BOOKORBIT_VERSION}" BOOKORBIT_UPDATE_PUBLIC_KEY="${BOOKORBIT_UPDATE_PUBLIC_KEY}")
-set(CLIENT_SOURCES src/client.cpp src/client.h src/covers.cpp src/covers.h)
-set(FILE_SOURCES src/file_executor.h src/file_work.cpp src/file_work.h src/reader_history.cpp)
+set(CLIENT_SOURCES
+  src/bookorbit_session.cpp src/bookorbit_session.h
+  src/reading_progress.cpp src/reading_progress.h
+  src/book_merge_job.cpp src/book_merge_job.h
+  src/session_credentials.cpp src/session_credentials.h
+  src/preferences.cpp src/preferences.h
+  src/diagnostic_log.cpp src/diagnostic_log.h
+  src/client.cpp src/client.h
+  src/book_file.cpp src/book_file.h
+  src/catalog.cpp src/catalog.h
+  src/registry_storage.cpp src/registry_storage.h
+  src/registry_cleanup.cpp src/registry_cleanup.h
+  src/download_registry.cpp src/download_registry.h
+  src/download_job.cpp src/download_job.h
+  src/download_record.cpp src/download_record.h
+  src/library_model.cpp src/library_model.h
+  src/sync_model.cpp src/sync_model.h
+  src/sync_decision.h src/progress_sync_job.cpp src/progress_sync_job.h
+  src/library_verification_job.cpp src/library_verification_job.h
+  src/sync_batch.cpp src/sync_batch.h
+  src/library_projection.cpp src/library_projection.h
+  src/covers.cpp src/covers.h
+)
+set(COMMIT_SOURCES src/file_commit.cpp src/file_commit.h)
+set(READER_SOURCES src/reader_database.cpp src/reader_database.h src/reader_history.cpp)
+set(FILE_SOURCES src/file_executor.cpp src/file_executor.h src/file_work.cpp src/file_work.h ${READER_SOURCES} ${COMMIT_SOURCES})
 set(SOURCES src/i18n.h src/main.cpp src/launcher.cpp src/launcher.h ${CLIENT_SOURCES} ${FILE_SOURCES} src/progress.cpp src/progress.h src/device.cpp src/device.h src/ota.cpp src/ota.h src/update.cpp src/update.h)
 if(POCKETBOOK_TOOLCHAIN_LOADED)
   if(NOT POCKETBOOK_QT_SDK)
@@ -56,11 +80,20 @@ endif()
 if(BOOKORBIT_CHECKS AND NOT POCKETBOOK_TOOLCHAIN_LOADED)
   enable_testing()
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  add_executable(launcher_check tools/launcher_check.cpp src/launcher.cpp qml/app.qrc)
+  add_executable(launcher_check tools/launcher_check.cpp src/launcher.cpp ${COMMIT_SOURCES} qml/app.qrc)
   target_link_libraries(launcher_check PRIVATE Qt6::Core Qt6::Gui)
   target_include_directories(launcher_check PRIVATE src)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(launcher_check PRIVATE -Wl,--wrap=fsync)
+    target_compile_definitions(launcher_check PRIVATE BOOKORBIT_FSYNC_CHECK)
+  endif()
   add_test(NAME launcher_registration COMMAND launcher_check)
   # Compiled once for client_check, audit_check and ota_check; --wrap stays per executable.
+  add_executable(reading_progress_check tools/reading_progress_check.cpp src/reading_progress.cpp)
+  target_include_directories(reading_progress_check PRIVATE src)
+  target_link_libraries(reading_progress_check PRIVATE Qt6::Core)
+  add_test(NAME reading_progress_contract COMMAND reading_progress_check)
+
   add_library(bookorbit_test_http OBJECT ${CLIENT_SOURCES} ${FILE_SOURCES} src/progress.cpp src/progress.h)
   target_link_libraries(bookorbit_test_http PUBLIC Qt6::Core Qt6::Gui Qt6::Network Qt6::Xml Qt6::Sql z)
   target_compile_definitions(bookorbit_test_http PUBLIC BOOKORBIT_TEST_HTTP)
@@ -83,21 +116,29 @@ if(BOOKORBIT_CHECKS AND NOT POCKETBOOK_TOOLCHAIN_LOADED)
   target_include_directories(worker_check PRIVATE src)
   target_compile_options(worker_check PRIVATE -Wall -Wextra -Wpedantic)
   add_test(NAME file_workers COMMAND worker_check)
+  add_executable(reader_database_check tools/reader_database_check.cpp ${READER_SOURCES})
+  target_link_libraries(reader_database_check PRIVATE Qt6::Core Qt6::Sql)
+  target_include_directories(reader_database_check PRIVATE src)
+  target_compile_definitions(reader_database_check PRIVATE BOOKORBIT_SQLITE_CHECK)
+  target_compile_options(reader_database_check PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME reader_database COMMAND reader_database_check)
   add_test(NAME mock_contract COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_mock.py)
-  add_executable(fb2_check tools/fb2_check.cpp src/progress.cpp src/progress.h src/file_work.cpp src/file_work.h)
+  add_executable(fb2_check tools/fb2_check.cpp src/progress.cpp src/progress.h src/file_work.cpp src/file_work.h ${COMMIT_SOURCES})
   target_link_libraries(fb2_check PRIVATE Qt6::Core Qt6::Xml z)
   target_include_directories(fb2_check PRIVATE src)
   target_compile_options(fb2_check PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_definitions(fb2_check PRIVATE BOOKORBIT_TEST_HTTP)
   add_test(NAME fb2_positions COMMAND fb2_check)
   add_test(NAME client_integration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_desktop_checks.py $<TARGET_FILE:client_check> --native-layout)
+  add_test(NAME book_stream_limit COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_desktop_checks.py $<TARGET_FILE:client_check> --stream-limit)
+  set_tests_properties(book_stream_limit PROPERTIES TIMEOUT 390)
   add_test(NAME epub_memory COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_epub_memory.py $<TARGET_FILE:audit_check>)
   add_test(NAME audit_regressions COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/run_desktop_checks.py $<TARGET_FILE:audit_check>)
   add_executable(ota_check tools/ota_check.cpp src/device.cpp src/device.h src/update.cpp src/update.h src/ota.cpp qml/app.qrc)
   target_link_libraries(ota_check PRIVATE bookorbit_test_http Qt6::Qml Qt6::Quick)
   target_compile_options(ota_check PRIVATE -Wall -Wextra -Wpedantic)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(ota_check PRIVATE -Wl,--wrap=fsync -Wl,--wrap=unlink -Wl,--wrap=rmdir)
+    target_link_options(ota_check PRIVATE -Wl,--wrap=fsync -Wl,--wrap=unlink -Wl,--wrap=rmdir -Wl,--wrap=open -Wl,--wrap=open64)
     target_compile_definitions(ota_check PRIVATE BOOKORBIT_FSYNC_CHECK)
   endif()
   find_program(BOOKORBIT_TEST_OPENSSL openssl REQUIRED)
@@ -125,6 +166,7 @@ if(BOOKORBIT_CHECKS)
     set_tests_properties(language_ui PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
     add_test(NAME translation_catalogs COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_translations.py)
   endif()
+  target_compile_definitions(language_check PRIVATE BOOKORBIT_CHECK_ACCESS)
   target_include_directories(language_check PRIVATE src)
   target_compile_options(language_check PRIVATE -Wall -Wextra -Wpedantic)
 endif()

@@ -1,0 +1,48 @@
+{
+  "book": {
+    "files": [
+      {
+        "format": "epub",
+        "id": 101,
+        "role": "content",
+        "sizeBytes": 995
+      }
+    ],
+    "id": 1,
+    "selectedFile": {
+      "format": "epub",
+      "id": 101,
+      "role": "content",
+      "sizeBytes": 995
+    },
+    "title": "Fixture"
+  },
+  "bookId": 1,
+  "bytes": 995,
+  "fileId": 101,
+  "filename": "101-01234567-89ab-4cde-8123-456789abcdef.epub",
+  "fixtureExtension": "preserve",
+  "format": "epub",
+  "progress": {
+    "future": {
+      "comment": null,
+      "steps": [
+        "old"
+      ]
+    },
+    "localBase": "epubcfi(/6/2!/4/2/1:3)",
+    "pending": {
+      "cfi": "epubcfi(/6/2!/4/2/1:2)",
+      "pageNumber": null,
+      "percentage": 75
+    },
+    "pendingLocal": "epubcfi(/6/2!/4/2/1:3)",
+    "profile": "default",
+    "remoteBase": {
+      "cfi": "epubcfi(/6/2!/4/2/1:3)",
+      "pageNumber": null,
+      "percentage": 75
+    }
+  },
+  "sha256": "c3d5a1a008b02b6ce99b83482b70faf429c61e77bbd968a4d1f685605b509ee3"
+}

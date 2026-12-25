@@ -5,6 +5,8 @@ build/
 .DS_Store
 /tools/*
 !/tools/client_check.cpp
+!/tools/catalog_313_check.h
+!/tools/reading_progress_check.cpp
 !/tools/fb2_check.cpp
 !/tools/catalog_ui_check.cpp
 !/tools/native_sync_check.cpp
@@ -18,6 +20,11 @@ build/
 !/tools/fixture_position.py
 !/tools/inspect_position.py
 !/tools/audit_check.cpp
+!/tools/download_record_check.h
+!/tools/book_file_check.h
+!/tools/fixtures/
+/tools/fixtures/*
+!/tools/fixtures/download_records/
 !/tools/audit_fixtures.py
 !/tools/check_epub_memory.py
 !/tools/run_desktop_checks.py
@@ -31,3 +38,5 @@ build/
 !/tools/dev.py
 !/tools/capture_frame.py
 !/tools/check_live.py
+!/tools/reader_database_check.cpp
+!/tools/measure_progress.py

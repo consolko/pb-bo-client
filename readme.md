@@ -4,11 +4,11 @@
 
 <p align="center"><img src="assets/readme/status-en.svg" alt="Status: in development"> <img src="assets/readme/languages-en.svg" alt="Languages: EN / RU"></p>
 
-An app for PocketBook 634. Connect to your BookOrbit server, download books and open them in the built-in reader. EPUB and supported FB2 reading positions are restored after the first download and can also be synchronized manually.
+An app for PocketBook 634. Connect to **BookOrbit 3.13.0 or later**, download books and open them in the built-in reader. The app can restore an EPUB or supported FB2 position on first download and sync it manually later.
 
 [Features](#features) · [Screenshots](#screenshots) · [Installation](#install) · [Getting started](#start) · [Position sync](#sync) · [Building](#development)
 
-> **In development.** Target firmware: U634.6.10.3425. Main workflows have been tested in pbemu. The current sources have not completed acceptance testing on a physical PB634; compatibility with other models and firmware versions is unconfirmed.
+> **In development.** The app targets firmware U634.6.10.3425. Main workflows have been tested in pbemu. Acceptance on a physical PB634 is still pending. Compatibility with other models and firmware versions is unconfirmed.
 
 <a id="screenshots"></a>
 ## Interface
@@ -27,8 +27,8 @@ Captured in pbemu with firmware U634.6.10.3425, using test books and the Russian
 <a id="features"></a>
 ## Features
 
-- **Library.** Catalog with covers, title/author/series search and pagination. Search collections and open their books.
-- **Book details.** Description, edition information, reading status, rating, personal note and collections, when supplied by the server. These details are read-only for now.
+- **Library.** Browse covers and collections or search by title, author or series. Catalog searches accept up to 200 characters. Longer queries stay in the field for editing. The Downloads tab still accepts up to 500 characters.
+- **Book details.** View the description, edition, reading status, personal rating including half stars, notes and collections. The app caches these details for offline reading.
 - **Downloads.** Choose a file, format and folder; cancel, retry and check SHA-256 integrity. Keep several formats of the same book. Maximum file size: 100 MiB.
 - **Offline reading.** The Downloads tab works without signing in. Book metadata and covers are cached on the device. EPUB, FB2, PDF, TXT and DJVU open in the built-in reader. Other formats can be downloaded, but cannot be opened from the client yet.
 - **Reading position.** Manually exchange EPUB and supported FB2 progress with the server for one file or all downloaded syncable files belonging to the current connection. A first download waits briefly for native library registration and restores an exact server position when no local position conflicts. Conflicts require an explicit choice.
@@ -46,6 +46,8 @@ To roll back, close the app and restore the previous executable and, if necessar
 <a id="start"></a>
 ## Getting started
 
+The minimum supported server version is **BookOrbit 3.13.0**. The app checks the server version and the `reading-progress` feature after sign-in and session restoration. If the server needs an update, the feature is missing or the check fails, position sync stays unavailable. You can still read downloaded books.
+
 1. Open the app and tap **Sign in** in the header. To add another server later, go to **Settings** → **Saved connections** → **Add**.
 2. Enter the server address, such as `https://books.example.org`, your username and password. Tap **Sign in**. Use the server's base address without `/api/v1`.
 3. If needed, go to **Book download folder** → **Choose folder…**. This setting affects new downloads; existing books stay where they are.
@@ -61,20 +63,22 @@ In **Settings** → **Interface language**, choose **English**, **Русский
 <a id="sync"></a>
 ## Position sync
 
-Close books in the built-in reader and return to the app. **The Home button does not close a book.** To sync the entire current connection, open **Sync** and tap **Sync all books**. The status filters affect the list only. The batch includes all downloaded files that support position sync for the current connection.
+Close books in the built-in reader and return to the app. **The Home button does not close a book.** Open **Sync** and tap **Sync all books** to process every supported download for this connection, one file at a time. Filters only change the list on screen. **Stop after current file** lets the current file finish and leaves the rest untouched.
 
 For a single EPUB or supported FB2, use **Sync reading position** in the book details. You can also open a book from the **Sync** list and select the file you want to sync. After receiving a position, open the book as usual.
 
 Review batch results in **Sync**. For a conflict, open the book, select the affected file and tap **Choose position**. Then select **Use reader position** or **Use BookOrbit position**. Tap **Decide later** to keep both positions and return to the conflict later.
 
-Limitations:
+If another device changes the server position during sync, the app checks the new position against the last confirmed pair. If both sides have changed and disagree, both positions remain available for review. After a lost or incomplete upload response, run sync again. The app reads the server position before deciding what to do next.
 
-- Position sync supports EPUB and experimental direct FB2. It uses **CFI** coordinates; percentages are approximate. Neither percentages nor device timestamps decide which position wins a conflict.
+### File checks and limits
+
+- Position sync uses an exact **CFI** coordinate. Percentages are estimates. Neither percentages nor device clocks decide which position wins a conflict. BookOrbit accepts outgoing CFIs up to 2,000 characters. Longer coordinates stay intact on the reader.
 - **Experimental FB2:** the original file stays unchanged and no auxiliary EPUB is created. The adapter supports prose, nested chapters, inline formatting, empty lines and notes. Metadata covers and long prose sections are supported. Images inside the reading body, tables, poems and individual paragraphs over 60,000 UTF-16 units stop sync without changing progress. Files over 16 MiB and unrecognized structures/coordinates are also rejected. The native model is pinned to U634.6.10.3425 and its reader library hash; the Foliate conversion was checked against BookOrbit source `55110d5b449db7e471d2a8e1ba370c15fb3cb018`. This is not general FB2 compatibility.
-- Regular sync checks the local SHA-256 and exchanges progress without downloading the book again. **Verify library files** in Settings separately downloads and compares all downloaded formats for the current account, sequentially and with cancellation support. It does not replace books or sync progress. A detected mismatch is saved and blocks position sync while keeping local reading available. A matching verification or an explicit **Download again** clears the block. Until verification runs, the app assumes the server has not replaced content under the same file ID.
+- Regular sync checks the local SHA-256 and the file's membership in the server book without downloading the book again. To detect a server replacement under the same file ID, use **Verify library files** in Settings. It downloads and compares all formats for this account, one at a time. You can cancel it. A mismatch pauses position sync and keeps the local copy readable. A matching check or an explicit **Download again** clears a normal file mismatch.
+- After a server-side book merge, the app checks that the new book lists the same file ID and verifies the server copy against the local SHA-256. It moves only the verified edition and keeps its file, positions and unresolved changes. If either check fails, the local copy stays linked to the old book. Refresh the details to check the link again. When a merge interrupts sync, start sync again after verification.
 - Incoming positions use the built-in library's internal API, only on U634.6.10.3425 with a verified `libframework2.so` hash and closed books. Other firmware/library versions block position application.
-- If server progress includes a page number or other coordinates the client cannot preserve, uploading a position is blocked.
-- The BookOrbit API used here does not support conditional progress writes. Re-reading before upload reduces, but does not eliminate, concurrent-update races.
+- Uploads stop if the app cannot preserve a page number, narration position, Kobo or KOReader data.
 - **There is no background sync.** Opening a book from the library, leaving the reader, sleep and wake do not initiate sync. Use the app's sync controls.
 
 <a id="development"></a>
@@ -85,7 +89,7 @@ The client is written in C++20 and Qt Quick/QML. On the reader, it uses Qt 6.8.2
 <details>
 <summary>Building for PocketBook</summary>
 
-You need Git and Docker or Podman. The compiler, CMake, Qt and cross-compilation libraries are supplied by the container. The SDK and image below are pinned to the versions used in the working build procedure. The image supports Linux amd64/arm64; on macOS and Windows it runs inside a Linux VM.
+You need Git and Docker or Podman. The container supplies the compiler, CMake, Qt and cross-compilation libraries. The commands choose a pinned Linux builder image for the host architecture. The x86-64 image matches the release workflow. The ARM64 image is used for local builds. On macOS and Windows the container runs in a Linux VM.
 
 From the cloned client repository containing `CMakeLists.txt`, get [pocketbook-sdk-qt6](https://github.com/fstanis/pocketbook-sdk-qt6) in a sibling folder:
 
@@ -102,12 +106,16 @@ From the client repository root:
 ```bash
 BO_SOURCE="$PWD"
 BO_SDK="$(cd ../pocketbook-sdk-qt6 && pwd)"
-BO_IMAGE="ghcr.io/fstanis/pocketbook-sdk-qt6-builder@sha256:4028eba9874caf760592e9d3e81b8f396ef78413c74758a4608fa0a4a8eff62a"
+case "$(uname -m)" in
+  x86_64|amd64) BO_IMAGE="ghcr.io/fstanis/pocketbook-sdk-qt6-builder@sha256:4015337a8c57c56b54239861e41487922b49779b0e0a277637ae53e311103344" ;;
+  arm64|aarch64) BO_IMAGE="ghcr.io/fstanis/pocketbook-sdk-qt6-builder@sha256:4028eba9874caf760592e9d3e81b8f396ef78413c74758a4608fa0a4a8eff62a" ;;
+  *) BO_IMAGE="" ;;
+esac
 
 docker run --rm \
   -v "$BO_SOURCE:/src" \
   -v "$BO_SDK:/sdk:ro" \
-  -w /src "$BO_IMAGE" bash -lc \
+  -w /src "${BO_IMAGE:?Requires an amd64 or arm64 host}" bash -lc \
   'cmake -S . -B build/pocketbook \
     -DPOCKETBOOK_QT_SDK=/sdk \
     -DCMAKE_BUILD_TYPE=Release \
@@ -128,13 +136,13 @@ The versioned `tools/` folder contains development and test tools. Ordinary buil
 
 The desktop build supports the interface and server API. Integration with the built-in library and PocketBook position sync require a device build.
 
-Dependencies: **CMake 3.21+**, a C++20 compiler, **Qt 6.5+** with Core, Gui, Qml, Quick, Network and Xml, the QtQuick.Controls and QtQuick.Layouts QML modules, and zlib. On Ubuntu/Debian with a suitable Qt version:
+The desktop build requires **CMake 3.21+**, a C++20 compiler, **Qt 6.5+** with Core, Gui, Qml, Quick, Network, Sql and Xml, the QtQuick.Controls and QtQuick.Layouts QML modules, and zlib. The following commands include the SQLite driver used by the desktop checks on Debian or Ubuntu with a suitable Qt version.
 
 ```bash
 sudo apt-get install build-essential cmake qt6-base-dev qt6-declarative-dev \
   qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts \
   qml6-module-qtquick-templates qml6-module-qtquick-window \
-  qml6-module-qtqml-workerscript qt6-svg-plugins zlib1g-dev
+  qml6-module-qtqml-workerscript qt6-svg-plugins libqt6sql6-sqlite zlib1g-dev
 
 cmake -S . -B build/desktop -DCMAKE_BUILD_TYPE=Release -DBOOKORBIT_CHECKS=OFF
 cmake --build build/desktop -j2
@@ -154,13 +162,13 @@ Client data is stored in `/mnt/ext1/applications/bookorbit/`:
 |---|---|
 | `accounts.json` | Saved server addresses and usernames |
 | `preferences.json` | Interface language, download folder, book order and diagnostic setting |
-| Connection directories | Download metadata, position sync state, covers and session |
+| Connection directories | Download records and position journals in `records/<fileId>.json`, selected editions in `file-choices.json`, covers and session |
 | `diagnostic.log` | Operation log, when enabled |
 | `certificates/<server-hostname>.pem` | Additional trusted CA for the named server |
 
 The app creates its data directory on first launch. Books are saved to your chosen folder, defaulting to `/mnt/ext1/Books` if it exists, otherwise `/mnt/ext1/books`. The download folder must be on the same filesystem as the client data. Desktop data uses `QStandardPaths::AppLocalDataLocation` for the application name `bookorbit`.
 
-**Passwords are not saved.** To restore sign-in, the app saves a refresh token only when restrictive file permissions can be confirmed. Filesystems that cannot confirm this protection require signing in again after restart. Signing out removes the local session and keeps downloaded books.
+**Passwords are not saved.** The app stores a refresh token in the connection's `session.json`. On filesystems with per-file permissions it requires owner-only access. On FAT and exFAT, anyone with access to the storage can read the token. Keep backups private. Signing out removes the local session and keeps downloaded books.
 
 Enable diagnostics in Settings to write the operation log to `diagnostic.log`.
 
@@ -169,7 +177,21 @@ Enable diagnostics in Settings to write the operation log to `diagnostic.log`.
 <details>
 <summary>Server and HTTPS</summary>
 
-The client uses the BookOrbit `/api/v1` API with `clientKind: native` sign-in. It needs a compatible server providing the catalog, collections, file downloads and EPUB progress. Catalog access and sign-in were tested with BookOrbit 3.0.0; compatibility with all later versions is not guaranteed.
+The client uses `clientKind: native` sign-in and the BookOrbit 3.13.0 API. Earlier servers are unsupported.
+
+| Request | What the client checks |
+|---|---|
+| `GET /api/v1/app-info` | Server version 3.13.0 or later and `reading-progress` in `features` |
+| `POST /api/v1/books/query` | Search text up to 200 characters. The card and offline cache use `ratingExact` when available and fall back to `rating` for a missing or null value. |
+| `GET /api/v1/reading-progress?fileId=…` | The current position and server timestamps for one edition |
+| `GET /api/v1/reading-progress?bookId=…` | Positions for a book's files, matched by `fileId` to find the primary edition |
+| `PUT /api/v1/reading-progress` | A conditional text write with `text.cfi`, `percentage` and `editedAt`. The API accepts up to 25 distinct file IDs. **Sync all books** sends one at a time. |
+
+Before each upload, including after a restart, the client reads the current server position and uses the later of `updatedAt` and `text.updatedAt` for `editedAt`. For an empty position with no timestamp it uses `1970-01-01T00:00:00.000Z`. A nonempty position without a usable timestamp blocks upload. The server may accept a write in the same millisecond or insert a row if the previous one was deleted. These timestamps cannot detect every concurrent edit.
+
+A `saved` result must match both the file ID and the outgoing CFI. The client then confirms the position with a fresh GET. A `superseded` result triggers a new comparison with the server position. After HTTP 401, a lost response or an incomplete result, the client retains the unconfirmed `outgoing` entry and skips automatic PUT replay.
+
+Only a 404 with `errorCode=BOOK_MERGED` and a valid `errorMeta.targetBookId` starts a merge check. A plain 404 leaves the original book linked. When the new file or its membership differs, the record keeps the target ID in `mergedInto`. A matching file hash alone cannot clear that block.
 
 Normal builds accept HTTPS only and verify server certificates. For a private certificate authority, place its public PEM certificate in `certificates/<server-hostname>.pem` inside the client data directory, for example `certificates/books.example.org.pem`. Do not put the private key there.
 
@@ -183,8 +205,12 @@ The sources retain the default address `https://books.lan` and a public CA from 
 | Path | Purpose |
 |---|---|
 | `src/main.cpp` | Application and Qt/QML startup |
-| `src/client.*` | BookOrbit API, connections, catalog, downloads and progress exchange |
-| `src/device.*` | InkView, built-in reader, system language and native position application |
+| `src/client.*` | Coordinates user actions and exposes state to QML |
+| `src/bookorbit_session.*`, `src/session_credentials.*`, `src/reading_progress.*` | HTTP, sessions and the reading position API |
+| `src/catalog.*`, `src/library_projection.*` | Catalog navigation, book details and list updates |
+| `src/download_registry.*`, `src/download_job.*`, `src/book_merge_job.*` | Local records, downloads and verified book merges |
+| `src/progress_sync_job.*`, `src/sync_batch.*` | Per-file position exchange and batch control |
+| `src/device.*`, `src/reader_database.*` | InkView, native reader integration and library data |
 | `src/progress.*` | EPUB CFI validation, direct FB2 coordinate mapping and approximate reading percentage |
 | `src/i18n.h` | Language selection and translation of saved messages |
 | `qml/` | Interface, icons and QML resources |
@@ -197,7 +223,7 @@ The sources retain the default address `https://books.lan` and a public CA from 
 <details>
 <summary>Automated checks</summary>
 
-GitHub Actions builds the desktop app in Debian trixie with Qt 6 and runs CTest. Checks use temporary data, synthetic EPUBs and an HTTP server on a random local port. No credentials or live BookOrbit server are required.
+GitHub Actions builds the desktop app in Debian trixie with Qt 6 and runs CTest. Checks use temporary data, synthetic books and an HTTP server on a random local port. No credentials or live BookOrbit server are required. The checks also need Python 3 and OpenSSL.
 
 ```bash
 cmake -S . -B build/desktop -DCMAKE_BUILD_TYPE=Debug -DBOOKORBIT_CHECKS=ON
@@ -208,20 +234,20 @@ ctest --test-dir build/desktop --output-on-failure
 The full `client_integration` check emulates the PocketBook storage layout and needs writable `/mnt/ext1/books` and `/mnt/ext1/applications`. Run it in a disposable Linux container, as in `.github/workflows/desktop.yml`, never on mounted storage from a real reader. Other checks use temporary directories:
 
 ```bash
-ctest --test-dir build/desktop -R 'audit_regressions|mock_contract|language_ui|translation_catalogs' --output-on-failure
+ctest --test-dir build/desktop -R 'reading_progress_contract|audit_regressions|mock_contract|language_ui|translation_catalogs' --output-on-failure
 ```
 
 `tools/run_desktop_checks.py` starts the test server and passes `BOOKORBIT_TEST_ENDPOINT` to the check executable. Production builds do not use this variable. Desktop CTest does not establish device compatibility or validate the private firmware ABI.
 
 ### Changes after the audit
 
-- After an HTTP 401 during progress upload, the session is restored, but the original POST is not repeated. The next manual sync checks both positions and the profile again. The `outgoing` journal is retained until the result is confirmed.
+- `reading_progress_contract` checks the BookOrbit 3.13.0 data format. The integration checks cover session recovery, stale writes, partial results, book merges and cached ratings.
 - Downloading an existing file again first retrieves its current metadata. Before replacing the old copy, the new EPUB is checked for container, OPF, spine and local resource validity. This is a limited structural check, not EPUBCheck.
 - A simple DOCTYPE without external identifiers or an internal subset is accepted. Comments and CDATA are treated as logical CFI text fragments; equivalent validated coordinates do not cause false conflicts.
 - Checking a specific coordinate does not require parsing the other chapters. If the API or native setter requires a percentage and it cannot be estimated, the write is blocked with an explanation. A zero percentage is not substituted.
 - Messages from quick actions stay on the original screen; cover URLs are refreshed separately. The automatic three-way comparison decision is implemented in `sync_decision.h`.
 
-Remaining work includes moving heavy file operations to a worker, using targeted QAbstractListModel updates instead of the general `changed` signal, further separating Client responsibilities, conditional server progress writes and physical PB634 acceptance testing. Firmware, native library hash and closed-reader restrictions still apply.
+The file worker owns the EPUB and FB2 caches. Library and sync models update individual rows when a file status changes. Acceptance on a physical PB634 remains a separate step.
 
 </details>
 

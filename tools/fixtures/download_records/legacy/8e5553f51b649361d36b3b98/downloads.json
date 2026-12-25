@@ -1,0 +1,24 @@
+{
+  "101": {
+    "bookId": 1,
+    "bytes": 995,
+    "fileId": 101,
+    "fixtureExtension": "preserve",
+    "progress": {
+      "future": {
+        "comment": null,
+        "steps": [
+          "old"
+        ]
+      },
+      "localBase": "epubcfi(/6/2!/4/2/1:3)",
+      "profile": "default",
+      "remoteBase": {
+        "cfi": "epubcfi(/6/2!/4/2/1:3)",
+        "pageNumber": null,
+        "percentage": 75
+      }
+    },
+    "sha256": "c3d5a1a008b02b6ce99b83482b70faf429c61e77bbd968a4d1f685605b509ee3"
+  }
+}

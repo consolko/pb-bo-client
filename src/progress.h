@@ -2,10 +2,21 @@
 #include <QString>
 #include <QVariantMap>
 #include <memory>
+#include <utility>
 struct Fb2Index;
 using Fb2Snapshot = std::shared_ptr<const Fb2Index>;
 Fb2Snapshot fb2Index(const QString &path);
 #include "file_work.h"
+
+// FileExecutor owns one scope in its worker. Tools that resolve positions
+// directly keep a scope on their stack, inside the application lifetime.
+struct ProgressCaches;
+class ProgressCacheScope {
+    std::unique_ptr<ProgressCaches> caches;
+public:
+    ProgressCacheScope();
+    ~ProgressCacheScope();
+};
 
 // Percentage is a text-length estimate; only CFI is used to restore a position.
 // Validated ranges use their start when a reader needs a single location.
@@ -21,10 +32,14 @@ bool sameEpubPosition(const QString &path, const QString &first, const QString &
 // Bounded container/package/resource validation before committing a download.
 // Does not claim full EPUB conformance or CFI support for every resource.
 bool validEpub(const QString &path);
-void clearEpubCache(); // Call in the owning file thread when its account scope changes.
+void clearProgressCaches(); // An account change releases both formats in the file thread.
 #ifdef BOOKORBIT_TEST_HTTP
+class QTimer;
+std::pair<QTimer *, QTimer *> progressCacheTimers();
 struct ProgressWork {
     quint64 packages=0,chapters=0,lengthPasses=0,lengthReads=0,hits=0,evictions=0,fb2Parses=0;
+    quint64 fb2ParagraphVisits=0,fb2SearchNanos=0;
+    qint64 fb2IndexBytes=0;
     qint64 cachedBytes=0;
     int cachedBooks=0,cachedNodes=0;
 };

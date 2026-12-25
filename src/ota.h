@@ -4,6 +4,9 @@
 #include <QByteArray>
 
 namespace Ota {
+#ifdef BOOKORBIT_TEST_HTTP
+inline thread_local qint64 manifestLookupNs = 0;
+#endif
 constexpr qint64 maxArchive = 32 * 1024 * 1024;
 constexpr qint64 maxClient = 32 * 1024 * 1024;
 QString version();

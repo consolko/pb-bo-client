@@ -6,6 +6,9 @@
 #include <QJsonDocument>
 #include <QFileInfo>
 #include <QDir>
+#ifdef BOOKORBIT_TEST_HTTP
+#include <QElapsedTimer>
+#endif
 #include <QLibrary>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -38,9 +41,12 @@ bool newer(const QString &a, const QString &b) {
 }
 QByteArray publicKey() { return QByteArray::fromHex(BOOKORBIT_UPDATE_PUBLIC_KEY); }
 QByteArray read(const QString &path, qint64 limit) {
-    const QFileInfo info(path);
-    if (!info.isFile() || info.isSymLink() || info.size()>limit || info.canonicalFilePath()!=info.absoluteFilePath()) return {};
-    QFile file(path); return file.open(QIODevice::ReadOnly) ? file.read(limit+1) : QByteArray{};
+    const auto stamp = fileStamp(path);
+    QFile file(path);
+    if (!stamp.valid || stamp.bytes > limit || !file.open(QIODevice::ReadOnly) || fileStamp(file.handle()) != stamp) return {};
+    const auto bytes = file.read(limit + 1);
+    if (bytes.size() != stamp.bytes || fileStamp(file.handle()) != stamp || fileStamp(path) != stamp) return {};
+    return bytes;
 }
 QString hashFile(const QString &path) {
     return QString::fromLatin1(digestFile(path,activeFileCancellation));
@@ -85,6 +91,10 @@ struct evp_pkey_st; struct evp_md_ctx_st; struct evp_md_st; struct evp_pkey_ctx_
 bool verifyManifest(const QByteArray &data, const QByteArray &sig,QJsonObject *out,QString *error) {
     const QByteArray key=publicKey();
     if (key.size()!=32 || sig.size()!=64 || data.isEmpty() || data.size()>65536) return fail(error,"Missing or invalid update signature");
+#ifdef BOOKORBIT_TEST_HTTP
+    QElapsedTimer lookup;
+    lookup.start();
+#endif
     QLibrary crypto("crypto",3);
     const auto nid=reinterpret_cast<int(*)(const char*)>(crypto.resolve("OBJ_txt2nid"));
     const auto makeKey=reinterpret_cast<evp_pkey_st*(*)(int,engine_st*,const unsigned char*,size_t)>(crypto.resolve("EVP_PKEY_new_raw_public_key"));
@@ -93,6 +103,9 @@ bool verifyManifest(const QByteArray &data, const QByteArray &sig,QJsonObject *o
     const auto freeCtx=reinterpret_cast<void(*)(evp_md_ctx_st*)>(crypto.resolve("EVP_MD_CTX_free"));
     const auto init=reinterpret_cast<int(*)(evp_md_ctx_st*,evp_pkey_ctx_st**,const evp_md_st*,engine_st*,evp_pkey_st*)>(crypto.resolve("EVP_DigestVerifyInit"));
     const auto verify=reinterpret_cast<int(*)(evp_md_ctx_st*,const unsigned char*,size_t,const unsigned char*,size_t)>(crypto.resolve("EVP_DigestVerify"));
+#ifdef BOOKORBIT_TEST_HTTP
+    manifestLookupNs += lookup.nsecsElapsed();
+#endif
     if(!nid||!makeKey||!freeKey||!makeCtx||!freeCtx||!init||!verify) return fail(error,"OpenSSL Ed25519 unavailable");
     auto *pk=makeKey(nid("ED25519"),nullptr,reinterpret_cast<const unsigned char*>(key.constData()),key.size());
     auto *ctx=makeCtx();
@@ -138,6 +151,8 @@ InstallResult install(const QString &staged,const QString &destination,const QJs
     if(!safeDirectory(target.absolutePath()) || !safeDirectory(source.absolutePath())) return failed("install.paths: unsafe or missing directory");
     if(target.isSymLink() || !target.isFile()) return failed("install.destination: missing file or symlink: "+destination);
     if(source.isSymLink() || !source.isFile()) return failed("install.source: missing file or symlink");
+    const auto sourceStamp = fileStamp(staged);
+    if (!sourceStamp.valid) return failed("install.source: invalid executable");
     if(source.size()!=m["bytes"].toInteger()) return failed("install.size: staged executable size differs");
     if(hashFile(staged)!=m["sha256"].toString()) return failed("install.hash: staged executable checksum differs");
     if(!elf(staged)) return failed("install.abi: incompatible executable");
@@ -145,6 +160,7 @@ InstallResult install(const QString &staged,const QString &destination,const QJs
     // Never truncate a running executable, and never retain a previous version.
     QFile input(staged); QSaveFile output(destination); output.setDirectWriteFallback(false);
     if(!input.open(QIODevice::ReadOnly)) return failed("install.open_source: "+input.errorString());
+    if (fileStamp(input.handle()) != sourceStamp) return failed("install.source: executable changed");
     if(!output.open(QIODevice::WriteOnly)) return failed("install.open_destination: "+output.errorString());
     while(!input.atEnd()) {
         const auto chunk=input.read(65536);
@@ -161,6 +177,8 @@ InstallResult install(const QString &staged,const QString &destination,const QJs
         if(::fstat(output.handle(),&mode)!=0 || !(mode.st_mode&S_IXUSR))
             return failed("install.permissions: temporary file is not executable");
     }
+    if (input.error() != QFileDevice::NoError || fileStamp(input.handle()) != sourceStamp || fileStamp(staged) != sourceStamp)
+        return failed("install.source: executable changed while copying");
     auto result=commit(output);
     if(result.state!=InstallState::Complete) { result.detail="install."+result.detail; return result; }
     if(::unlink(QFile::encodeName(staged))!=0) return {InstallState::InstalledCleanupPending,"install.cleanup: cannot remove staged executable"};
@@ -174,14 +192,10 @@ InstallResult finishInstall(const QString &staged,const QString &destination,con
        target.canonicalFilePath()!=destination || target.size()!=m["bytes"].toInteger() ||
        hashFile(destination)!=m["sha256"].toString() || !elf(destination))
         return uncertain("install.confirm: installed executable does not match");
-    const int file=::open(QFile::encodeName(destination),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
-    if(file<0) return uncertain("install.confirm: cannot open executable");
-    const bool synced=::fsync(file)==0; ::close(file);
-    if(!synced || !stamp.valid || fileStamp(destination)!=stamp) return uncertain("install.sync_file: cannot confirm installed executable");
-    const int dir=::open(QFile::encodeName(target.absolutePath()),O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-    if(dir<0) return uncertain("install.open_directory: cannot confirm directory");
-    const bool ok=::fsync(dir)==0; ::close(dir);
-    if(!ok || fileStamp(destination)!=stamp) return uncertain("install.sync_directory: cannot confirm replacement");
+    QString error;
+    if (!confirmFile(destination, &error)) return uncertain("install." + error);
+    if (!stamp.valid || fileStamp(destination) != stamp)
+        return uncertain("install.confirm: installed executable changed");
     if(QFileInfo::exists(staged) && ::unlink(QFile::encodeName(staged))!=0)
         return {InstallState::InstalledCleanupPending,"install.cleanup: cannot remove staged executable"};
     return {InstallState::Complete,{}};

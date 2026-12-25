@@ -40,6 +40,8 @@ def write_fixtures(directory: Path) -> None:
         'doctype': archive(doctype='<!DOCTYPE html>'),
         'comment': archive('<p id="p">ab<!--ignored-->cd</p>'),
         'cdata': archive('<p id="p">a<![CDATA[bc]]>d</p>'),
+        'preview': archive('<h2>Chapter</h2><p>abc🚀  <![CDATA[first   line  ]]><!--skip--><i>next</i>'
+                           + 'x' * 170 + '</p>'),
         'empty_chunk': archive('<p id="p"><em>x</em></p>'),
         'unicode': archive('<p id="p">a\U0001f680b</p>'),
         'whitespace': archive('<p id="p">  <!--ignored--> </p>'),
