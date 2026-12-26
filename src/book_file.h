@@ -30,6 +30,7 @@ struct Edition {
 
 int libraryBookId(const QJsonObject &record);
 QJsonArray bookFiles(const QJsonObject &book);
+QJsonObject uniqueBookFile(const QJsonObject &book, FileId id);
 QJsonObject recordedEdition(const QJsonObject &record);
 QString fileFormat(const QJsonObject &file);
 bool readableFormat(const QString &format);

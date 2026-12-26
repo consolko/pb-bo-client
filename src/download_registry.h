@@ -1,6 +1,7 @@
 #pragma once
 
 #include "registry_cleanup.h"
+#include "download_record.h"
 #include "registry_storage.h"
 #include <functional>
 
@@ -24,7 +25,7 @@ public:
         QString id, path, profile;
         quint64 generation, revision;
     };
-    using IntentDone = std::function<void(const FileCommitResult &, const FileStamp &, bool)>;
+    using IntentDone = std::function<void(const FileCommitResult &, const FileStamp &, bool, const QJsonObject &)>;
 
     DownloadRegistry(FileExecutor &files, std::function<bool()> busy, Diagnostic log);
     ~DownloadRegistry() override;
@@ -49,7 +50,7 @@ public:
     void storeRecord(const QString &id, const QJsonObject &record);
     bool saveRecord(const QString &id, const QJsonObject &record);
     MetadataResult updateMetadata(const QJsonObject &book, MetadataSource source);
-    FileCancellation saveProgressIntent(const Intent &intent, const QJsonObject &fields, IntentDone done);
+    FileCancellation saveProgressIntent(const Intent &intent, const DownloadRecord::ProgressIntent &action, IntentDone done);
     bool reserveRecordWrite(const QString &id, quint64 expectedRevision);
     void finishDownloadWrite(const QString &id, const QString &path, FileCommitState state);
     bool needsRecovery(const QString &id) const { return awaitingRecovery.contains(id); }

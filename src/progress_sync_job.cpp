@@ -7,7 +7,6 @@
 #include "download_registry.h"
 #include <QDateTime>
 #include <QTimer>
-#include <algorithm>
 #include <utility>
 
 namespace {
@@ -43,18 +42,18 @@ bool ProgressSyncJob::Result::success() const {
 void ProgressSyncJob::Result::saveStatus(DownloadRegistry &registry, const QString &id) {
     if (!fileCurrent || outcome == Outcome::NoRemoteProgress) return;
     auto record = registry.record(id);
-    const auto old = record["syncStatus"].toObject();
-    const auto previous = old.value("profile") == profile ? old : QJsonObject{};
-    record["syncStatus"] = DownloadRecord::update(previous, {{"state", statusKey(outcome)}, {"message", message.toJson()},
-        {"at", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}, {"profile", profile}}, {"text"});
+    const auto previous = DownloadRecord::profileState(record, DownloadRecord::Section::Status, profile);
+    DownloadRecord::setProfileState(record, DownloadRecord::Section::Status, profile,
+        DownloadRecord::update(previous, {{"state", statusKey(outcome)}, {"message", message.toJson()},
+            {"at", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}}, {"text"}));
     if (!persistStatus) {
         // A failed intent must not be made durable by a subsequent status write.
         registry.storeRecord(id, record);
     } else if (!registry.saveRecord(id, record)) {
         outcome = Outcome::Error;
         message = uiMessage("could_not_save_the_sync_result_resolve_the_storage_error_and_try_again");
-        record["syncStatus"] = DownloadRecord::update(previous,
-            {{"state", "error"}, {"message", message.toJson()}, {"profile", profile}}, {"text", "at"});
+        DownloadRecord::setProfileState(record, DownloadRecord::Section::Status, profile,
+            DownloadRecord::update(previous, {{"state", "error"}, {"message", message.toJson()}}, {"text", "at"}));
         registry.storeRecord(id, record);
     }
 }
@@ -232,15 +231,22 @@ void ProgressSyncJob::localChecked(const LocalCheck &check) {
     // The old id can now refer to a merged book. Establish membership before
     // applying a server position or making an outgoing intent durable.
     fetchBook([this, comparePositions](const QJsonObject &book) {
-        const auto variants = bookFiles(book);
+        const auto edition = Edition::fromJson(uniqueBookFile(book, FileId{id.toInt()}));
         const auto status = book["readStatus"];
-        const bool linked = std::any_of(variants.begin(), variants.end(), [this](const auto &file) {
-            return file.toObject()["id"].toInt() == id.toInt() &&
-                   fileFormat(file.toObject()) == record.value("format").toString("epub");
-        });
-        if (!linked) {
+        if (!edition.contentRole() || !edition.canSync(record.value("format").toString("epub"))) {
             finish(uiMessage("the_selected_file_is_no_longer_on_the_server_refresh_the_book_details"),
                    Outcome::RemoteFileChanged);
+            return;
+        }
+        if (edition.downloadReason == DownloadReason::InvalidMetadata) {
+            finish(uiMessage("the_server_returned_invalid_book_details"));
+            return;
+        }
+        if (!edition.matchesReceivedBytes(stamp.bytes)) {
+            // Block immediately. finish() persists the flag together with the
+            // status, even if a later GET omits the contradictory size.
+            registry.storeRecord(id, DownloadRecord::update(record, {{"remoteFileChanged", true}}));
+            finish(uiMessage("the_server_file_differs_progress_sync_is_paused"), Outcome::RemoteFileChanged);
             return;
         }
         if (!read || status.toObject()["status"] != "read") {
@@ -250,8 +256,8 @@ void ProgressSyncJob::localChecked(const LocalCheck &check) {
         // Both readers finished the book. Retire only outstanding intents,
         // never infer a coordinate or advance the confirmed baseline.
         const auto previous = registry.progressState(id, result.profile);
-        const auto state = DownloadRecord::update(previous, {},
-            {"pending", "pendingLocal", "outgoing", "conflictLocal", "conflictRemote"});
+        const auto state = DownloadRecord::update(DownloadRecord::withoutIntent(previous), {},
+            {"conflictLocal", "conflictRemote"});
         if (state != previous && !persist(state)) return;
         publishBook(status, QJsonValue::Undefined, Outcome::BothRead, uiMessage("book_is_marked_as_read_on_both"));
     });
@@ -308,7 +314,7 @@ void ProgressSyncJob::acceptWrite(const ReadingProgress::Result &write, const Re
         return;
     case ReadingProgress::Status::Superseded:
         // The server explicitly rejected this intent. Never reuse a choice made against the older row.
-        if (!persist(DownloadRecord::update(registry.progressState(id, result.profile), {}, {"outgoing"}))) return;
+        if (!persist(DownloadRecord::withoutIntent(registry.progressState(id, result.profile)))) return;
         input.choice = PositionChoice::Automatic;
         input.displayed.reset();
         superseded = changedChoice = true;
@@ -459,10 +465,7 @@ void ProgressSyncJob::decide(const RemoteCheck &analysis) {
                         shown->local != local || shown->remote != remote;
         if (changedChoice) action = SyncDecision::Conflict;
         else action = input.choice == PositionChoice::Reader ? SyncDecision::Upload : SyncDecision::ApplyRemote;
-    } else if (state["pending"].isObject() && state["pending"].toObject() == remote &&
-               state["pendingLocal"].toString() == local) {
-        action = SyncDecision::ApplyRemote;
-    }
+    } else action = recoverSync(action, state, local, remote);
     if (superseded && action == SyncDecision::Upload) action = SyncDecision::Conflict;
     if (action == SyncDecision::Unchanged) {
         if (persist(state)) updateBook(Outcome::Unchanged, uiMessage("progress_unchanged"));
@@ -526,12 +529,11 @@ void ProgressSyncJob::prepare(SyncDecision action, const PositionInfo &remoteInf
     });
 }
 
-bool ProgressSyncJob::persist(QJsonObject state) {
+bool ProgressSyncJob::persist(const QJsonObject &state, UiMessage error) {
     auto updated = registry.record(id);
-    state["profile"] = result.profile;
-    updated["progress"] = state;
+    DownloadRecord::setProfileState(updated, DownloadRecord::Section::Progress, result.profile, state);
     if (!registry.saveRecord(id, updated)) {
-        finish(uiMessage("could_not_save_progress_retry_sync"));
+        finish(error);
         return false;
     }
     if (registry.record(id) != updated) {
@@ -543,7 +545,7 @@ bool ProgressSyncJob::persist(QJsonObject state) {
 }
 
 void ProgressSyncJob::saveConflict(QVariantList previews) {
-    auto state = registry.progressState(id, result.profile);
+    auto state = DownloadRecord::withoutIntent(registry.progressState(id, result.profile));
     state["conflictLocal"] = local;
     state["conflictRemote"] = remote;
     if (!persist(state)) return;
@@ -560,7 +562,7 @@ void ProgressSyncJob::perform(SyncDecision action, const PreparedSync &prepared)
     }
     if (!acceptChoice()) return;
     if (action == SyncDecision::ApplyRemote) {
-        saveIntent({{"pending", remote}, {"pendingLocal", local}},
+        saveIntent(DownloadRecord::ApplyRemote{remote, local},
                    [this, reader = prepared.reader] { applyRemote(reader); });
         return;
     }
@@ -569,22 +571,18 @@ void ProgressSyncJob::perform(SyncDecision action, const PreparedSync &prepared)
         return;
     }
     outgoing = {{"source", "text"}, {"cfi", local}, {"pageNumber", QJsonValue::Null}, {"percentage", prepared.percentage}};
-    saveIntent({{"outgoing", outgoing}}, [this] {
+    saveIntent(DownloadRecord::Upload{outgoing}, [this] {
         request(Route::Upload, "/api/v1/reading-progress", [this](const QJsonObject &) {
             request(Route::Confirmation, progressRoute, [this](const QJsonObject &confirmed) { confirmUpload(confirmed); });
         });
     });
 }
 
-void ProgressSyncJob::saveIntent(const QJsonObject &fields, std::function<void()> confirmed) {
+void ProgressSyncJob::saveIntent(const DownloadRecord::ProgressIntent &action, std::function<void()> confirmed) {
     const DownloadRegistry::Intent intent{id, path, result.profile, generation, revision};
-    auto progress = DownloadRecord::update(registry.progressState(id, result.profile), fields);
-    progress["profile"] = result.profile;
-    auto expected = registry.record(id);
-    expected["progress"] = progress;
-    activeTask = registry.saveProgressIntent(intent, fields,
-        [self = QPointer<ProgressSyncJob>(this), expected, confirmed = std::move(confirmed)]
-        (const FileCommitResult &write, const FileStamp &file, bool cancelled) {
+    activeTask = registry.saveProgressIntent(intent, action,
+        [self = QPointer<ProgressSyncJob>(this), confirmed = std::move(confirmed)]
+        (const FileCommitResult &write, const FileStamp &file, bool cancelled, const QJsonObject &expected) {
             if (!self || self->finished) return;
             if (self->generation != self->registry.generation() || self->result.profile != readerProfile()) {
                 self->stale();
@@ -627,17 +625,8 @@ void ProgressSyncJob::confirmUpload(const QJsonObject &confirmed) {
         finish(uiMessage("the_server_position_changed_after_upload_check_again"), Outcome::Uncertain);
         return;
     }
-    auto updated = registry.record(id);
-    updated["progress"] = DownloadRecord::confirmedProgress(updated.value("progress").toObject(), result.profile, local, confirmed);
-    if (!registry.saveRecord(id, updated)) {
-        finish(uiMessage("uploaded_but_the_result_could_not_be_saved_check_again"));
-        return;
-    }
-    if (registry.record(id) != updated) {
-        stale();
-        return;
-    }
-    revision = registry.revision(id);
+    if (!persist(DownloadRecord::confirmedProgress(registry.progressState(id, result.profile), result.profile, local, confirmed),
+                 uiMessage("uploaded_but_the_result_could_not_be_saved_check_again"))) return;
     remote = confirmed;
     updateBook(Outcome::Uploaded, uiMessage("progress_sent_to_bookorbit"));
 }

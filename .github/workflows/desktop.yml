@@ -12,13 +12,14 @@ concurrency:
   group: desktop-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  QT_QPA_PLATFORM: offscreen
+  QT_QUICK_BACKEND: software
+
 jobs:
   desktop:
     runs-on: ubuntu-latest
     container: debian:trixie-slim
-    env:
-      QT_QPA_PLATFORM: offscreen
-      QT_QUICK_BACKEND: software
     steps:
       - name: Install build dependencies
         run: |
@@ -37,8 +38,18 @@ jobs:
           set -o pipefail
           cmake -S . -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBOOKORBIT_CHECKS=ON 2>&1 | tee artifacts/configure.log
           cmake --build build/desktop -j2 2>&1 | tee artifacts/build.log
-      - name: Run tests
-        run: ctest --test-dir build/desktop --output-on-failure --no-tests=error
+      - name: Run all test groups
+        run: |
+          failed=0
+          for label in state files formats ui ota; do
+            echo "::group::CTest $label"
+            ctest --test-dir build/desktop -L "^$label$" --output-on-failure --no-tests=error || failed=1
+            cp build/desktop/Testing/Temporary/LastTest.log "artifacts/ctest-$label.log" || failed=1
+            echo "::endgroup::"
+          done
+          # Keep running new tests even if they have not been assigned a group.
+          ctest --test-dir build/desktop -LE '^(state|files|formats|ui|ota)$' --output-on-failure --no-tests=ignore || failed=1
+          exit "$failed"
       - name: Preserve exact sources and test logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -47,4 +58,86 @@ jobs:
           path: |
             artifacts/
             build/desktop/Testing/Temporary/LastTest.log
+          retention-days: 7
+
+  sanitizers:
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - name: Install build and coverage dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates openssl build-essential cmake ninja-build python3 zlib1g-dev qt6-base-dev qt6-declarative-dev libqt6sql6-sqlite gcovr
+      - uses: actions/checkout@v4
+        with:
+          # A push can span multiple commits. For a PR compare its merge to the base.
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Instrument regression tests with ASan, UBSan and gcov
+        id: build
+        run: |
+          cmake -S . -B build/sanitized -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBOOKORBIT_CHECKS=ON \
+            -DCMAKE_CXX_FLAGS_DEBUG='-O0 -g1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all --coverage -fprofile-update=atomic'
+          cmake --build build/sanitized -j2 --target audit_check client_check fb2_check
+      - name: Check sync, ZIP, PDF and FB2 regressions
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          ctest --test-dir build/sanitized -R '^(sync_.*|pdf_replacement|fb2_positions|fb2_boundaries)$' \
+            --output-on-failure --no-tests=error
+      - name: Report application branch coverage for the regression suite
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          test -n "$(find build/sanitized -name '*.gcda' -print -quit)"
+          mkdir -p artifacts/coverage
+          # GCC can report different definition lines for inline constructors across test binaries.
+          gcovr build/sanitized --root . --filter 'src/' --merge-mode-functions=merge-use-line-min --txt-metric branch \
+            --txt artifacts/coverage/branches.txt --json artifacts/coverage/coverage.json \
+            --html-details artifacts/coverage/index.html --print-summary
+          for source in progress_sync_job.cpp file_work.cpp progress.cpp zip.h; do
+            grep -F "src/$source" artifacts/coverage/branches.txt
+          done
+      - name: Count covered branches on changed source lines
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Tags, manual runs and new branches have no previous ref.
+          if ! git -c safe.directory="$GITHUB_WORKSPACE" rev-parse --verify --quiet "${BASE_SHA}^{commit}" >/dev/null; then
+            BASE_SHA=HEAD^
+          fi
+          git -c safe.directory="$GITHUB_WORKSPACE" -c core.quotePath=false diff --no-color --unified=0 "$BASE_SHA" HEAD -- src/ > artifacts/coverage/changes.diff
+          python3 - <<'PY'
+          import json, re
+          from pathlib import Path
+          out = Path('artifacts/coverage')
+          changed, lines = {}, None
+          for line in (out / 'changes.diff').read_text().splitlines():
+              if line.startswith('+++ '):
+                  lines = changed.setdefault(line[6:].rstrip('\t'), set()) if line.startswith('+++ b/src/') else None
+              elif hunk := re.match(r'^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@', line):
+                  start, count = int(hunk[1]), int(hunk[2] or 1)
+                  if lines is not None:
+                      lines.update(range(start, start + count))
+          coverage = {f['file']: f['lines'] for f in json.loads((out / 'coverage.json').read_text())['files']}
+          report = ['Hit/total branches on changed lines (regression suite)']
+          for name, numbers in changed.items():
+              if not numbers:
+                  continue
+              hits = [b['count'] for line in coverage.get(name, []) if line['line_number'] in numbers
+                      for b in line.get('branches', [])]
+              value = f'{sum(n > 0 for n in hits)}/{len(hits)}' if hits else 'no branch data'
+              report.append(f'{name}: {value}')
+          result = '\n'.join(report) + '\n'
+          (out / 'changed-branches.txt').write_text(result)
+          print(result, end='')
+          PY
+      - name: Preserve sanitizer logs and branch reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sanitizer-checks-${{ github.sha }}
+          path: |
+            artifacts/coverage/
+            build/sanitized/Testing/Temporary/LastTest.log
           retention-days: 7

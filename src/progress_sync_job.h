@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bookorbit_session.h"
+#include "download_record.h"
 #include "progress.h"
 #include "sync_decision.h"
 #include <QPointer>
@@ -78,7 +79,7 @@ private:
     void prepare(SyncDecision action, const PositionInfo &remoteInfo);
     void perform(SyncDecision action, const PreparedSync &prepared);
     void saveConflict(QVariantList previews = {});
-    void saveIntent(const QJsonObject &fields, std::function<void()> confirmed);
+    void saveIntent(const DownloadRecord::ProgressIntent &action, std::function<void()> confirmed);
     void applyRemote(const PreparedReaderPosition &prepared);
     void confirmUpload(const QJsonObject &confirmed);
     void updateBook(Outcome outcome, const UiMessage &message);
@@ -87,7 +88,7 @@ private:
     bool sameAccount() const;
     bool acceptContext();
     bool acceptChoice();
-    bool persist(QJsonObject state);
+    bool persist(const QJsonObject &state, UiMessage error = uiMessage("could_not_save_progress_retry_sync"));
     void stale();
     void finish(UiMessage message, Outcome outcome = Outcome::Error);
 

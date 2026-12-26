@@ -43,8 +43,7 @@ QString DownloadRegistry::recordFile(const QString &id, const QJsonObject &recor
 }
 
 QJsonObject DownloadRegistry::progressState(const QString &id, const QString &profile) const {
-    const auto state = record(id)["progress"].toObject();
-    return state.value("profile") == profile ? state : QJsonObject{};
+    return DownloadRecord::profileState(record(id), DownloadRecord::Section::Progress, profile);
 }
 
 void DownloadRegistry::storeRecord(const QString &id, const QJsonObject &next) {
@@ -160,13 +159,12 @@ bool DownloadRegistry::reserveRecordWrite(const QString &id, quint64 expectedRev
     return true;
 }
 
-FileCancellation DownloadRegistry::saveProgressIntent(const Intent &intent, const QJsonObject &fields, IntentDone done) {
+FileCancellation DownloadRegistry::saveProgressIntent(const Intent &intent, const DownloadRecord::ProgressIntent &action, IntentDone done) {
     auto next = record(intent.id);
     if (intent.generation != generation() || needsRecovery(intent.id) || intent.path.isEmpty() || recordFile(intent.id, next) != intent.path ||
         !reserveRecordWrite(intent.id, intent.revision)) return {};
-    auto progress = DownloadRecord::update(progressState(intent.id, intent.profile), fields);
-    progress["profile"] = intent.profile;
-    next["progress"] = progress;
+    DownloadRecord::setProfileState(next, DownloadRecord::Section::Progress, intent.profile,
+        DownloadRecord::withIntent(progressState(intent.id, intent.profile), action));
     const auto path = recordPath(intent.id);
     const auto stamp = fileStamp(intent.path), registryStamp = fileStamp(path);
     return files.submit(this, [file=intent.path, path, next, stamp, registryStamp](const FileCancellation &cancel) {
@@ -185,7 +183,7 @@ FileCancellation DownloadRegistry::saveProgressIntent(const Intent &intent, cons
             else snapshot.stamps.remove(intent.id);
         }
         if (!owner) result = {FileCommitState::FailedBeforeReplace, "record ownership changed"};
-        done(result, stamp, cancelled);
+        done(result, stamp, cancelled, next);
     });
 }
 

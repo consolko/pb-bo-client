@@ -86,6 +86,8 @@ bool opened=false;
 static ReaderFileState nativeState=ReaderFileState::Closed;
 static bool nativeCompleted=false;
 static int nativeAttempts=0;
+enum class ReaderFailure { None, BeforeSave, AfterSave };
+static ReaderFailure readerFailure = ReaderFailure::None;
 ReaderRecents history;
 bool connectNetwork() { return true; }
 bool networkConnected() { return true; }
@@ -105,10 +107,12 @@ void scanBook(const QString &) {}
 bool openReader(const QString &) { opened=true; return true; }
 UiMessage saveReaderPosition(const QString &,const QString &expected,const PreparedReaderPosition &prepared,const QString &expectedProfile) {
     ++nativeAttempts;
+    if (readerFailure == ReaderFailure::BeforeSave) return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
     if (expected!=position || expectedProfile!=profile) return uiMessage("the_reader_position_or_profile_has_changed_retry_sync");
     if (!prepared.coordinate || prepared.native.isEmpty()) return uiMessage("the_position_does_not_match_this_book");
     if (!prepared.estimate) return uiMessage("the_position_was_recognized_but_the_book_percentage_could_not_be_b70578");
     position=prepared.native;
+    if (readerFailure == ReaderFailure::AfterSave) return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
     return {};
 }
 
@@ -344,7 +348,9 @@ static void controlRegressions(const QUrl &endpoint,const QString &root,const QS
                     ClientWorkerCheck::record(client,"101")==saved,"deferring preserves both positions and the conflict record");
             require(QMetaObject::invokeMethod(window,"openSync") &&
                     QMetaObject::invokeMethod(window,"openSyncBook",Q_ARG(QVariant,QString("book:1"))),"open the conflict group from Sync");
-            require(until([&] { return item("choosePosition-101"); }),"file conflict action is available");
+            // Main.qml posts setUiContext via Qt.callLater. Finish navigation before sending a key.
+            require(until([&] { return ClientWorkerCheck::uiContext(client)=="sync" && item("choosePosition-101"); }),
+                    "file conflict action is available after switching to Sync");
             WorkerGate preview(ClientWorkerCheck::executor(client),&client);
             require(until([&] { return preview.entered->load(); }),"hold conflict preview worker");
             click("choosePosition-101");
@@ -800,8 +806,8 @@ static void registryIntentChecks(const QString &root) {
         WorkerGate gate(files, &registry);
         require(until([&] { return gate.entered->load(); }), "hold the worker before writing the progress intent");
         bool confirmed = false;
-        const auto task = registry.saveProgressIntent(intent, {{"outgoing", outgoing}},
-            [&](const FileCommitResult &result, const FileStamp &stamp, bool cancelled) {
+        const auto task = registry.saveProgressIntent(intent, DownloadRecord::Upload{outgoing},
+            [&](const FileCommitResult &result, const FileStamp &stamp, bool cancelled, const QJsonObject &) {
                 confirmed = !cancelled && result.state == FileCommitState::Complete && stamp == fileStamp(intent.path);
             });
         require(task && !registry.reserveRecordWrite("101", intent.revision),
@@ -1593,7 +1599,7 @@ static void downloadJobChecks(const QUrl &endpoint, const QString &root, const Q
         const auto metadata = registry.updateMetadata({{"id", 1}, {"coverVersion", "late"}},
                                                       DownloadRegistry::MetadataSource::Page);
         require(!metadata.ok() && metadata.changed.isEmpty() &&
-                !registry.saveProgressIntent(intent, {{"pending", "stale"}}, {}) &&
+                !registry.saveProgressIntent(intent, DownloadRecord::ApplyRemote{}, {}) &&
                 diskRecord() == expectedRecord && client.localFile(0) == initial,
                 "late metadata and progress cannot overwrite a replaced but unpublished record");
 #endif
@@ -1607,6 +1613,10 @@ static void downloadJobChecks(const QUrl &endpoint, const QString &root, const Q
             "restart verifies the selected copy and retires only its reconciled journal");
     position = previousPosition;
 }
+
+#include "sync_recovery_check.h"
+#include "sync_edition_check.h"
+#include "zip_io_check.h"
 
 static void syncIntentChecks(const QUrl &endpoint, const QString &root, const QString &fault) {
     const auto previousPosition = position, previousProfile = profile;
@@ -2147,9 +2157,26 @@ static void contentAndStampChecks(const QString &root) {
     const auto directory = root + "/stamp";
     require(QDir().mkpath(directory), "create the identity fixture");
     const auto path = directory + "/book";
+    // One blank page with an uncompressed PDF 1.5 cross-reference stream.
+    const auto streamPdf = QByteArray("%PDF-1.5\n"
+        "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+        "2 0 obj\n<< /Type /Pages /Count 1 /Kids [3 0 R] >>\nendobj\n"
+        "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] >>\nendobj\n"
+        "4 0 obj\n<< /Type /XRef /Size 5 /Root 1 0 R /W [1 4 2] /Length 35 >>\nstream\n") +
+        QByteArray::fromHex("0000000000ffff01000000090000010000003a00000100000073000001000000ba0000") +
+        "\nendstream\nendobj\nstartxref\n186\n%%EOF\n";
+    mode(path, streamPdf);
+    require(validContent(path, "pdf") && !validContent(path, "pdf", cancelled),
+            "a binary PDF cross-reference stream and cancellation are supported");
+    for (const auto &data : {QByteArray("%PDF-1.6"), QByteArray("%PDF-1.6\n%%EOF\n"),
+                             QByteArray(streamPdf).replace("186\n", "999\n"),
+                             QByteArray(streamPdf).replace("/XRef", "/Page")}) {
+        mode(path, data);
+        require(!validContent(path, "pdf"), "PDF headers and incorrect cross-reference streams are rejected");
+    }
     const QList<QPair<QString, QByteArray>> samples{
         {"docx", QByteArray::fromHex("504b0304")}, {"cbz", QByteArray::fromHex("504b0304")},
-        {"pdf", "%PDF-1.6"}, {"djvu", "AT&TFORM"}, {"fb2", "<FictionBook><body/></FictionBook>"}, {"txt", "Text"}};
+        {"djvu", "AT&TFORM"}, {"fb2", "<FictionBook><body/></FictionBook>"}, {"txt", "Text"}};
     for (const auto &[format, data] : samples) {
         mode(path, data);
         require(validContent(path, format) && !validContent(path, format, cancelled),
@@ -2173,6 +2200,24 @@ static void contentAndStampChecks(const QString &root) {
 }
 
 int main(int argc,char **argv) {
+    if (qEnvironmentVariableIsSet("BOOKORBIT_SYNC_CHECK")) {
+#ifdef BOOKORBIT_ARM_AUDIT
+        qputenv("QT_PLUGIN_PATH", "/ebrmain/plugins");
+        QCoreApplication app(argc, argv);
+#else
+        QGuiApplication app(argc, argv);
+#endif
+        ProgressCacheScope progressCaches;
+        require(argc == 3, "isolated recovery test directory and fault file supplied");
+        const QUrl endpoint(qEnvironmentVariable("BOOKORBIT_TEST_ENDPOINT", "http://host.containers.internal:8766"));
+        const QString root = QString::fromLocal8Bit(argv[1]), fault = QString::fromLocal8Bit(argv[2]);
+        const auto scenario = qEnvironmentVariable("BOOKORBIT_SYNC_CHECK");
+        if (scenario == "zip_io") zipIoChecks(root);
+        else if (scenario == "transitions") journalTransitionChecks();
+        else if (scenario == "edition") syncEditionChecks(endpoint, root, fault);
+        else syncRecoveryChecks(endpoint, root, fault, scenario);
+        return 0;
+    }
     QGuiApplication app(argc,argv);
     ProgressCacheScope progressCaches;
     if (argc == 5 && QByteArray(argv[1]) == "--measure-progress")
@@ -2218,6 +2263,8 @@ int main(int argc,char **argv) {
         require(!epubPosition(fixture(name),point,nullptr),"reject external identifiers, subsets and excessive depth");
     const QString asserted="epubcfi(/6/2[chapter-ref]!/4/2[p]/1:3)";
     require(sameEpubPosition(fixture("plain"),point,asserted),"validated ID assertions preserve position identity");
+    require(!epubPosition(fixture("plain"),"epubcfi(/6/2[chapter-ref]/1:0!/4/2[p]/1:3)",nullptr),
+            "an empty text step inside itemref cannot address the linked document");
     require(!sameEpubPosition(fixture("plain"),point,"epubcfi(/6/2[wrong]!/4/2/1:3)"),"wrong assertions never compare equal");
     require(sameEpubPosition(fixture("plain"),"epubcfi(/6/2!/4/2/1)","epubcfi(/6/2!/4/2/1:0)"),"implicit offset equals explicit zero");
     const QString range="epubcfi(/6/2!/4/2/1,:0,:3)",otherRange="epubcfi(/6/2!/4/2/1,:0,:4)";

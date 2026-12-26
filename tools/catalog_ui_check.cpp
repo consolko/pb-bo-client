@@ -119,6 +119,60 @@ int main(int argc, char **argv) {
         flick->setProperty("contentY",qMax(0.0,qMin(next,flick->property("contentHeight").toDouble()-viewport->height())));
         settle();
     };
+    if (qEnvironmentVariableIsSet("BOOKORBIT_CHECK_PDF")) {
+        require(wait(client, [&] { client.login(client.server(), "demo", "demo"); }) &&
+                wait(client, [&] { client.showDetail(1); }), "F01 open an isolated multi-format book");
+        client.selectFile(201);
+        reveal("detailScroll", "downloadButton");
+        require(wait(client, [&] { tap("downloadButton"); }) && waitForMaintenance(client) &&
+                !visible("openPdfBackup"), "F01 the first PDF download has no backup action");
+        const auto original = client.localFile(0);
+        auto &registry = ClientWorkerCheck::registry(client);
+        const auto backup = [&] { return registry.recordFile("201", registry.record("201")["previousPdf"].toObject()); };
+        const auto change = [&](const char *mode) {
+            setFault(mode);
+            require(!wait(client, [&] { client.verifyLibrary(); }) && client.detail()["remoteFileChanged"].toBool() &&
+                    visible("redownloadButton"), "F01 full verification offers to replace the changed PDF");
+        };
+        change("pdf_revised");
+        reveal("detailScroll", "redownloadButton");
+        require(wait(client, [&] { tap("redownloadButton"); }) && waitForMaintenance(client) &&
+                backup() == original && visible("openPdfBackup") && control("openPdfBackup")->isEnabled() &&
+                control("openPdfBackup")->property("text").toString() == "Открыть резервную копию PDF" &&
+                !visible("replacePdfBackup"), "F01 the card offers the original PDF independently of another download");
+        const auto current = client.localFile(0);
+        change("pdf_updated");
+        reveal("detailScroll", "openPdfBackup");
+        const auto checked = [&] { return control("replacePdfBackup")->property("checked").toBool(); };
+        require(visible("replacePdfBackup") && !checked(), "F01 the existing backup is protected by default");
+        capture("pdf-backup");
+        tap("replacePdfBackup"); settle();
+        require(checked(), "F01 touch enables replacement of the PDF backup");
+        client.selectFile(101); settle();
+        require(!visible("openPdfBackup") && !visible("replacePdfBackup"),
+                "F01 no backup controls are offered for another edition");
+        client.selectFile(201); settle();
+        reveal("detailScroll", "openPdfBackup");
+        require(!checked(), "F01 changing editions clears the previous confirmation");
+        tap("replacePdfBackup"); settle();
+        capture("pdf-replace");
+        reveal("detailScroll", "redownloadButton");
+        require(checked() && wait(client, [&] { tap("redownloadButton"); }) && waitForMaintenance(client) &&
+                client.localFile(0) != current && backup() == current && QFile::exists(current) &&
+                visible("openPdfBackup") && !visible("replacePdfBackup"),
+                "F01 only the explicitly confirmed copy becomes the new backup");
+        // Opening the book transfers focus to the stock reader. Do this last.
+        const auto active = client.localFile(0);
+        reveal("detailScroll", "openPdfBackup");
+        require(waitUntil([&] { return readerBookIndexed(current) && readerBookIndexed(active); }) &&
+                readerFileState(current) == ReaderFileState::Closed, "F01 the scanner registered both PDF paths");
+        require(wait(client, [&] { tap("openPdfBackup"); }) &&
+                waitUntil([&] { return readerFileState(current) == ReaderFileState::Open; }) &&
+                readerFileState(active) == ReaderFileState::Closed && client.localFile(0) == active &&
+                backup() == current, "F01 the stock reader opens the backup and leaves the active download intact");
+        require(warnings == 0, "F01 PDF controls produced no QML warnings");
+        return 0;
+    }
     require(!client.offlineOnly() && visible("catalog") && visible("loginButton"), "first launch opens Catalog with header sign-in");
     capture("first-launch");
     tap("navigationButton"); settle();

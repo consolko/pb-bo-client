@@ -21,6 +21,28 @@
 #include <cstdio>
 #include <cstdlib>
 
+#ifdef BOOKORBIT_PDF_STORAGE_CHECK
+#include <cerrno>
+#include <sys/stat.h>
+#include <unistd.h>
+static std::atomic_bool failPdfSync{false};
+static QString pdfStorageScope;
+static qint64 pdfStorageBytes = 0;
+extern "C" int __real_fsync(int fd);
+extern "C" int __wrap_fsync(int fd) {
+    if (failPdfSync.load()) {
+        struct stat info{};
+        const auto path = QFileInfo("/proc/self/fd/" + QString::number(fd)).symLinkTarget();
+        if (::fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size == pdfStorageBytes &&
+            QFileInfo(path).absolutePath() == pdfStorageScope && failPdfSync.exchange(false)) {
+            errno = ENOSPC;
+            return -1;
+        }
+    }
+    return __real_fsync(fd);
+}
+#endif
+
 bool networkAvailable = true;
 int networkConnectCalls = 0;
 bool connectNetwork() { ++networkConnectCalls; return networkAvailable; }
@@ -360,6 +382,174 @@ static void checkCatalogPersistence(const QUrl &endpoint, const QString &root, c
     }
 }
 
+static QByteArray checkPdfReplacement(const QUrl &endpoint, const QString &root, const QString &fault) {
+    const auto data = root + "/pdf-replacement";
+    const auto savedOpened = opened;
+    const auto savedPath = openedReaderPath;
+    const auto savedScan = scanned;
+    QString originalPath, replacementPath;
+    QByteArray original;
+    {
+        Client client(endpoint, data, nullptr, false);
+        write(fault, "features");
+        require(wait(client, [&] { client.login(client.server(), "demo", "demo"); }) &&
+                wait(client, [&] { client.showDetail(1); }), "F01 prepare an isolated PDF download");
+        client.selectFile(201);
+        require(wait(client, [&] { client.downloadSelected(); }) && waitForMaintenance(client),
+                "F01 download the original document");
+        originalPath = client.localFile(0);
+        original = contents(originalPath);
+        require(original.contains("PDF test") && validContent(originalPath, "pdf") && !client.detail()["hasPdfBackup"].toBool(),
+                "F01 the original PDF has content and a cross-reference table");
+        write(fault, "pdf_padding");
+        require(!wait(client, [&] { client.verifyLibrary(); }) && client.detail()["remoteFileChanged"].toBool(),
+                "F01 a same-size server mismatch offers an explicit replacement");
+        const auto recordPath = ClientWorkerCheck::registry(client).recordPath("201");
+        const auto record = contents(recordPath);
+        for (const auto *mode : {"pdf_padding", "pdf_bad_xref", "pdf_truncated"}) {
+            write(fault, mode);
+            require(!wait(client, [&] { client.downloadSelected(); }), "F01 reject a damaged PDF replacement");
+            ClientWorkerCheck::cleanup(client);
+            require(waitForMaintenance(client) && contents(recordPath) == record &&
+                    client.localFile(0) == originalPath && contents(originalPath) == original,
+                    "F01 cleanup preserves the original PDF and record after rejection");
+        }
+        write(fault, "pdf_revised");
+        auto &executor = ClientWorkerCheck::executor(client);
+        WorkerGate beforeHash(executor, &client);
+        require(waitUntil([&] { return beforeHash.entered->load(); }), "F01 hold the PDF worker before hashing");
+        client.downloadSelected();
+        require(waitUntil([&] { return bool(ClientWorkerCheck::task(client)); }), "F01 the previous PDF hash is queued");
+        const auto hash = ClientWorkerCheck::task(client);
+        WorkerGate validation(executor, &client);
+        beforeHash.open();
+        require(waitUntil([&] {
+            const auto task = ClientWorkerCheck::task(client);
+            return validation.entered->load() && task && task != hash && client.downloadCancellable();
+        }), "F01 hold the revised PDF at the validation step");
+        const auto pending = ClientWorkerCheck::task(client);
+        require(!wait(client, [&] { client.cancelDownload(); }) && pending->load() && !client.downloading(),
+                "F01 cancel validation before the revised PDF is published");
+        validation.open();
+        require(waitForMaintenance(client) && contents(recordPath) == record &&
+                client.localFile(0) == originalPath && contents(originalPath) == original,
+                "F01 delayed validation cannot replace the original after cancellation");
+#ifdef BOOKORBIT_PDF_STORAGE_CHECK
+        pdfStorageScope = ClientWorkerCheck::scope(client);
+        pdfStorageBytes = original.size();
+        failPdfSync = true;
+        const bool accepted = wait(client, [&] { client.downloadSelected(); });
+        const bool injected = !failPdfSync.exchange(false);
+        require(injected && !accepted && waitForMaintenance(client) && contents(recordPath) == record &&
+                client.localFile(0) == originalPath && contents(originalPath) == original,
+                "F01 ENOSPC during PDF staging leaves the original record and file intact");
+#endif
+    }
+    {
+        Client client(endpoint, data);
+        require(waitForLibrary(client) && waitForMaintenance(client) && client.localFile(0) == originalPath &&
+                wait(client, [&] { client.openFile(201, false); }) && openedReaderPath == originalPath,
+                "F01 the original is still selected and opens offline after restart");
+        write(fault, "features");
+        require(wait(client, [&] { client.login(client.server(), "demo", "demo"); }),
+                "F01 sign in again to retry the replacement");
+        client.showSyncFile(201);
+        write(fault, "pdf_revised");
+        require(wait(client, [&] { client.downloadSelected(); }) && waitForMaintenance(client),
+                "F01 a structurally valid revised PDF is accepted");
+        auto &registry = ClientWorkerCheck::registry(client);
+        const auto record = registry.record("201");
+        replacementPath = registry.recordFile("201", record);
+        require(replacementPath != originalPath && contents(replacementPath).contains("PDF edit") &&
+                registry.recordFile("201", record["previousPdf"].toObject()) == originalPath &&
+                contents(originalPath) == original &&
+                QDir(registry.scope() + "/transfers").entryList({"*.json"}).isEmpty(),
+                "F01 publish the revised PDF with a recovery path independent of transfer journals");
+    }
+    {
+        Client client(endpoint, data);
+        require(waitForLibrary(client) && waitForMaintenance(client), "F01 reload the active and recovery PDF");
+        ClientWorkerCheck::cleanup(client);
+        auto &registry = ClientWorkerCheck::registry(client);
+        require(waitForMaintenance(client) && client.localFile(0) == replacementPath &&
+                registry.recordFile("201", registry.record("201")["previousPdf"].toObject()) == originalPath &&
+                contents(originalPath) == original &&
+                wait(client, [&] { client.openFile(201, false); }) && openedReaderPath == replacementPath,
+                "F01 restart and orphan cleanup keep the original while opening the revised PDF");
+        client.showSyncFile(201);
+        const auto record = contents(registry.recordPath("201"));
+        const auto connects = networkConnectCalls;
+        const auto modified = QByteArray(original).replace("PDF test", "PDF mine");
+        require(client.detail()["hasPdfBackup"].toBool() && wait(client, [&] { client.openPdfBackup(); }) &&
+                openedReaderPath == originalPath && networkConnectCalls == connects &&
+                client.localFile(0) == replacementPath && contents(registry.recordPath("201")) == record,
+                "F01 the offline card opens the protected copy without replacing the active PDF");
+        write(originalPath, modified);
+        openedReaderPath.clear();
+        require(!wait(client, [&] { client.openPdfBackup(); }) && openedReaderPath.isEmpty() &&
+                client.status() == uiMessage("pdf_backup_unavailable").text() &&
+                client.localFile(0) == replacementPath && contents(registry.recordPath("201")) == record,
+                "F01 a same-size modification of the backup cannot open or invalidate the current file");
+        write(originalPath, original);
+        client.closeDetail();
+        write(fault, "features");
+        require(wait(client, [&] { client.login(client.server(), "demo", "demo"); }),
+                "F01 sign in to check PDF recovery rotation");
+        client.showSyncFile(201);
+        const auto active = [&] { return registry.recordFile("201", registry.record("201")); };
+        const auto backup = [&] { return registry.recordFile("201", registry.record("201")["previousPdf"].toObject()); };
+        const auto download = [&](const char *mode, bool replaceBackup = false) {
+            write(fault, mode);
+            return wait(client, [&] { client.downloadSelected(replaceBackup); });
+        };
+        require(download("pdf_revised") && active() == replacementPath && backup() == originalPath,
+                "F01 an identical download does not rotate the backup");
+        require(!download("pdf_padding", true) && waitForMaintenance(client) && active() == replacementPath &&
+                backup() == originalPath && contents(originalPath) == original,
+                "F01 a rejected third version leaves both PDFs in place");
+        require(download("pdf_updated") && waitForMaintenance(client) && contents(active()).contains("PDF next") &&
+                backup() == originalPath && contents(originalPath) == original && !QFile::exists(replacementPath) &&
+                wait(client, [&] { client.openPdfBackup(); }) && openedReaderPath == originalPath,
+                "F01 neither opening the current PDF nor a failed replacement authorizes replacing the backup");
+        require(download("pdf_revised") && waitForMaintenance(client) && backup() == originalPath,
+                "F01 the backup survives repeated unconfirmed downloads");
+        replacementPath = active();
+        const auto savedBlocked = blockedPath;
+        blockedPath = originalPath;
+        require(download("pdf_updated", true) && waitForMaintenance(client) && contents(active()).contains("PDF next") &&
+                backup() == replacementPath && contents(replacementPath).contains("PDF edit") &&
+                contents(originalPath) == original,
+                "F01 explicit confirmation rotates the backup but retains an older PDF while it is open");
+        blockedPath = savedBlocked;
+        write(originalPath, modified);
+        ClientWorkerCheck::cleanup(client);
+        require(waitForMaintenance(client) && contents(originalPath) == modified,
+                "F01 the oldest file is protected if its bytes changed outside BookOrbit");
+        write(originalPath, original);
+        ClientWorkerCheck::cleanup(client);
+        require(waitForMaintenance(client) && !QFile::exists(originalPath) && backup() == replacementPath &&
+                QDir(registry.scope() + "/transfers").entryList({"*.json"}).isEmpty(),
+                "F01 cleanup retires only the oldest closed version");
+        require(QFile::remove(active()) && download("pdf_updated") && waitForMaintenance(client) &&
+                backup() == replacementPath && contents(replacementPath).contains("PDF edit"),
+                "F01 repair of a missing active PDF preserves the last good copy");
+        const auto repaired = active();
+        require(QFile::remove(backup()) && download("pdf_revised") && waitForMaintenance(client) &&
+                backup() == repaired && contents(repaired).contains("PDF next") && !QFile::exists(replacementPath),
+                "F01 a manually removed backup is replaced on the next change");
+        const auto intact = active();
+        write(repaired, modified);
+        require(download("pdf_updated") && waitForMaintenance(client) && backup() == intact &&
+                contents(repaired) == modified && wait(client, [&] { client.openPdfBackup(); }) &&
+                openedReaderPath == intact, "F01 a modified backup cannot displace the last intact PDF or be deleted");
+    }
+    opened = savedOpened;
+    openedReaderPath = savedPath;
+    scanned = savedScan;
+    write(fault, "");
+    return original;
+}
+
 int main(int argc, char **argv) {
 #ifdef BOOKORBIT_DESKTOP_CHECK
     QGuiApplication app(argc, argv);
@@ -388,6 +578,10 @@ int main(int argc, char **argv) {
 #endif
     require(argc == 3, "data directory and fixture fault file supplied");
     const QString root = QString::fromLocal8Bit(argv[1]), fault = QString::fromLocal8Bit(argv[2]);
+    if (qEnvironmentVariableIsSet("BOOKORBIT_CHECK_PDF")) {
+        checkPdfReplacement(endpoint, root, fault);
+        return 0;
+    }
     Client c(endpoint, root); require(waitForLibrary(c),"registry snapshot loaded");
     write(fault, "");
     require(!c.configure("http://example.com", "demo"), "reject non-local HTTP");
@@ -1412,6 +1606,7 @@ int main(int argc, char **argv) {
     require((savedFolders.configure("https://books.example.test", "other") && waitForLibrary(savedFolders)) && savedFolders.books().isEmpty(), "shared folder does not expose another account's books");
 
     const QByteArray recoveryEpub = contents(changedFile);
+    const QByteArray recoveryPdf = checkPdfReplacement(endpoint, root, fault);
     for (const auto &format : {QString("epub"), QString("pdf")}) {
         for (bool shared : {false, true}) for (bool replacement : {false, true}) for (int phase = 0; phase < 3; ++phase) {
             const QString caseName = "bookorbit-check-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -1427,8 +1622,9 @@ int main(int argc, char **argv) {
             const QString previousStem = "700-"+QUuid::createUuid().toString(QUuid::WithoutBraces);
             const QString nextPath = directory+"/"+nextStem+"."+format, previousPath = directory+"/"+previousStem+"."+format;
             const QString part = caseScope+"/"+nextStem+".part", journal = caseScope+"/transfers/"+nextStem+".json";
-            const QByteArray nextBytes = format == "epub" ? recoveryEpub : QByteArray("%PDF-1.4\nsynthetic recovery\n");
-            const QByteArray previousBytes = format=="epub" ? contents(root+"/compressed.epub") : nextBytes+"previous";
+            const QByteArray nextBytes = format == "epub" ? recoveryEpub : recoveryPdf;
+            const QByteArray previousBytes = format=="epub" ? contents(root+"/compressed.epub") :
+                QByteArray(recoveryPdf).replace("PDF test", "PDF prev");
             auto recordFor = [&](const QString &stem, const QByteArray &bytes) {
                 QJsonObject file{{"id",700},{"format",format},{"role","primary"},{"sizeBytes",double(bytes.size())}};
                 QJsonObject book{{"id",700},{"title","Recovery"},{"selectedFile",file},{"files",QJsonArray{file}}};
@@ -1554,6 +1750,17 @@ int main(int argc, char **argv) {
             progressWrites(root,101)==epubPuts, "FB2 progress uses its own file identity");
     require(wait(features,[&] { features.syncFile(202); }) &&
             progressWrites(root,202)==1, "unchanged FB2 does not echo upload");
+    {
+        const auto &registry = ClientWorkerCheck::registry(features);
+        const auto baseline = registry.progressState("202", fakeProfile);
+        const auto before = fakePosition, applied = appliedCfi;
+        write(fault, "fb2_boundary");
+        require(!baseline.isEmpty() && !wait(features, [&] { features.syncFile(202); }) &&
+                features.status() == uiMessage("could_not_match_the_server_cfi_to_this_book_progress_was_kept_unchanged").text() &&
+                registry.progressState("202", fakeProfile) == baseline && fakePosition == before &&
+                appliedCfi == applied && progressWrites(root, 202) == 1,
+                "ambiguous FB2 gap leaves both positions and the confirmed baseline intact");
+    }
     fakePosition="pbr:/word?page=0&offs=21";
     const int bookGets = requests(root,"GET /api/v1/reading-progress?bookId=1");
     write(fault,"fb2_remote");

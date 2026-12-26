@@ -3,6 +3,26 @@
   <context>
     <name>BookOrbit</name>
     <message>
+      <source>Open PDF backup</source>
+      <translation>Открыть резервную копию PDF</translation>
+    </message>
+    <message>
+      <source>Replace backup with current PDF</source>
+      <translation>Заменить резервную копию текущим PDF</translation>
+    </message>
+    <message>
+      <source>Only proceed if the current PDF opens correctly. A successful download will overwrite your backup.</source>
+      <translation>Убедитесь, что текущий PDF открывается и читается. После успешной загрузки он заменит резервную копию.</translation>
+    </message>
+    <message>
+      <source>A new download will replace the current PDF and keep your backup.</source>
+      <translation>Новый файл заменит текущий PDF. Резервная копия сохранится.</translation>
+    </message>
+    <message>
+      <source>The PDF backup is missing or has changed.</source>
+      <translation>Резервная копия PDF отсутствует или изменилась.</translation>
+    </message>
+    <message>
       <source>This book has no content file available for download.</source>
       <translation>У этой книги нет файла для скачивания.</translation>
     </message>

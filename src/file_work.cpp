@@ -7,6 +7,7 @@
 #include <QHash>
 #include <QFileInfo>
 #include <QCryptographicHash>
+#include <QRegularExpression>
 #include <QXmlStreamReader>
 #include <QDir>
 #include <QSaveFile>
@@ -38,6 +39,57 @@ QByteArray cachedDigest(const QString &path,const FileCancellation &cancel) {
     }
     return digest;
 }
+
+// Check the last revision's structural anchors, including PDF 1.5+ cross-reference
+// streams. A bounded check cannot guarantee rendering, so a changed PDF also
+// retains a recovery copy in the download record.
+static bool validPdf(QFile &file, const QByteArray &head, const FileCancellation &cancel) {
+    static const QRegularExpression header(R"(\A%PDF-(?:1\.[0-7]|2\.0)[ \t]*[\r\n])");
+    if (!header.match(QString::fromLatin1(head)).hasMatch()) return false;
+
+    constexpr qint64 window = 64 * 1024;
+    const auto size = file.size();
+    const auto tailSize = qMin(size, window);
+    if (tailSize <= 0 || !file.seek(size - tailSize)) return false;
+    const auto tail = QString::fromLatin1(file.read(tailSize));
+    if (tail.size() != tailSize || fileCancelled(cancel)) return false;
+    static const QRegularExpression footer(R"(\bstartxref\s+([0-9]{1,12})\s+%%EOF\s*\z)");
+    const auto end = footer.match(tail);
+    if (!end.hasMatch()) return false;
+    const auto offset = end.captured(1).toLongLong();
+    const auto length = size - tailSize + end.capturedStart() - offset;
+    if (offset < 9 || length <= 0 || !file.seek(offset)) return false;
+    const auto chunk = qMin(length, window);
+    const auto index = QString::fromLatin1(file.read(chunk));
+    if (index.size() != chunk || file.error() != QFileDevice::NoError || fileCancelled(cancel)) return false;
+
+    QString dictionary;
+    if (index.startsWith("xref")) {
+        static const QRegularExpression table(R"(\Axref\s+\d+\s+[1-9]\d*\s+\d{10}\s+\d{5}\s+[nf]\b)");
+        if (!table.match(index).hasMatch()) return false;
+        const auto trailer = tail.lastIndexOf("trailer", end.capturedStart());
+        if (trailer < 0 || size - tailSize + trailer <= offset) return false;
+        dictionary = tail.mid(trailer + 7, end.capturedStart() - trailer - 7).trimmed();
+    } else {
+        static const QRegularExpression object(R"(\A[1-9]\d*\s+\d+\s+obj\s*)");
+        static const QRegularExpression type(R"(/Type\s*/XRef\b)");
+        static const QRegularExpression widths(R"(/W\s*\[\s*\d+\s+\d+\s+\d+\s*\])");
+        static const QRegularExpression bytes(R"(/Length\s+[1-9]\d*\b)");
+        static const QRegularExpression close(R"(endstream\s+endobj\s*\z)");
+        const auto start = object.match(index);
+        const auto stream = index.indexOf("stream");
+        if (!start.hasMatch() || stream <= start.capturedEnd() ||
+            !close.match(tail.left(end.capturedStart())).hasMatch()) return false;
+        dictionary = index.mid(start.capturedEnd(), stream - start.capturedEnd()).trimmed();
+        if (!type.match(dictionary).hasMatch() || !widths.match(dictionary).hasMatch() ||
+            !bytes.match(dictionary).hasMatch()) return false;
+    }
+    static const QRegularExpression count(R"(/Size\s+[1-9]\d*\b)");
+    static const QRegularExpression root(R"(/(?:Root\s+[1-9]\d*\s+\d+\s+R|Prev\s+\d+)\b)");
+    return dictionary.startsWith("<<") && dictionary.endsWith(">>") &&
+           count.match(dictionary).hasMatch() && root.match(dictionary).hasMatch();
+}
+
 bool validContent(const QString &path,const QString &format,const FileCancellation &cancel) {
     if (fileCancelled(cancel)) return false;
     if (format=="epub" || format=="kepub") return validEpub(path) && !fileCancelled(cancel);
@@ -45,7 +97,7 @@ bool validContent(const QString &path,const QString &format,const FileCancellati
     if (!file.open(QIODevice::ReadOnly)) return false;
     const auto head=file.peek(1024);
     if (format=="docx" || format=="cbz") return head.startsWith(QByteArray("PK\003\004",4));
-    if (format=="pdf") return head.startsWith("%PDF-");
+    if (format=="pdf") return validPdf(file, head, cancel);
     if (format=="djvu") return head.startsWith("AT&TFORM");
     if (format=="fb2") {
         QXmlStreamReader xml(&file);

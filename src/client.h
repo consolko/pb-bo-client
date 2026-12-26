@@ -109,8 +109,9 @@ public:
     Q_INVOKABLE void refreshDetail();
     Q_INVOKABLE void closeDetail();
     Q_INVOKABLE void selectFile(int fileId);
-    Q_INVOKABLE void downloadSelected();
+    Q_INVOKABLE void downloadSelected(bool replacePdfBackup = false);
     Q_INVOKABLE void openSelected(bool applyIncoming = true);
+    Q_INVOKABLE void openPdfBackup();
     Q_INVOKABLE void syncSelected();
     bool progressConflict() const { return !batch.syncing() && !conflictId.isEmpty(); }
     QString conflictDescription() const { return conflictMessage; }
@@ -253,7 +254,7 @@ private:
     void notifyOperation();
     void invalidateBook(int bookId,bool sync=true) { projection.invalidateBook(bookId,sync); }
     QJsonObject localBook(int bookId) const;
-    void setSyncResult(const QString &id, const UiMessage &text);
+    void setSyncResult(const QString &id, const QString &profile, const UiMessage &text);
     void clearSyncResult(const QString &id);
 #ifdef BOOKORBIT_TEST_HTTP
     mutable PresentationWork presentationCounters;
@@ -312,9 +313,12 @@ private:
     void cleanupCovers();
     QJsonArray visibleItems(bool applyQuery=true) const;
     QString localFile(const QJsonObject &book, LocalFiles *files=nullptr) const;
-    void downloadBook(const QJsonObject &book, bool renew = true, bool refetch = false);
+    void downloadBook(const QJsonObject &book, bool renew = true, bool refetch = false,
+                      DownloadJob::PdfBackup backup = DownloadJob::PdfBackup::Preserve);
     void finishDownload(DownloadJob::Result result, quint64 dialogGeneration);
-    void openBook(const QJsonObject &book, bool applyIncoming);
+    enum class OpenCopy { Active, PdfBackup };
+    QString pdfBackupPath(const QJsonObject &book) const;
+    void openBook(const QJsonObject &book, bool applyIncoming, OpenCopy copy = OpenCopy::Active);
     QJsonObject selectBookFile(QJsonObject book, LocalFiles *files=nullptr) const;
     QVariantMap bookSummary(const QJsonObject &book, LocalFiles *files=nullptr) const;
     QVariantMap fileSummary(const QJsonObject &book, LocalFiles *files=nullptr) const;

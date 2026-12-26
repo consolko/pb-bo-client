@@ -5,7 +5,6 @@
 #include "download_record.h"
 #include "download_registry.h"
 #include "library_verification_job.h"
-#include <QJsonArray>
 #include <utility>
 
 BookMergeJob::BookMergeJob(BookOrbitSession &session, FileExecutor &executor,
@@ -79,16 +78,7 @@ void BookMergeJob::checkBook(const QJsonObject &response) {
         return;
     }
     book = DownloadRecord::detailedBook(response);
-    QJsonObject selected;
-    for (const auto item : book.value("files").toArray()) {
-        const auto candidate = item.toObject();
-        if (candidate.value("id").toInt() != id.toInt()) continue;
-        if (!selected.isEmpty()) {
-            mismatch();
-            return;
-        }
-        selected = candidate;
-    }
+    const auto selected = uniqueBookFile(book, FileId{id.toInt()});
     const auto edition = Edition::fromJson(selected);
     if (!edition.canDownload() || (!previous.isEmpty() &&
         (edition.format != previous.value("format").toString("epub") ||
@@ -135,8 +125,9 @@ void BookMergeJob::rebind() {
     auto stored = previous.value("book").toObject();
     stored["id"] = targetId;
     book = DownloadRecord::mergeBook(stored, book);
-    const auto updated = DownloadRecord::update(previous, {{"bookId", targetId}, {"book", book}},
-                                                 {"remoteFileChanged", "mergedInto"});
+    auto updated = DownloadRecord::update(previous, {{"bookId", targetId}, {"book", book}},
+                                           {"remoteFileChanged", "mergedInto"});
+    DownloadRecord::clearFileErrors(updated);
     if (!registry.saveRecord(id, updated)) {
         finish(uiMessage("details_received_but_not_saved_for_offline_use"));
         return;

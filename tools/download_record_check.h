@@ -72,7 +72,7 @@ static void downloadRecordChecks(const QUrl &endpoint,const QString &root,const 
             if (!legacy) {
                 require(client.busy(),"metadata request is pending before the event loop can deliver its reply");
                 auto newer=ClientWorkerCheck::record(client,"101");
-                progressBeforeDetail["outgoing"]=QJsonObject{{"cfi",progressBeforeDetail.value("localBase")}};
+                progressBeforeDetail["annotation"]=extra;
                 newer["progress"]=progressBeforeDetail;
                 require(ClientWorkerCheck::save(client,"101",newer),"confirm a newer progress record while detail metadata is in flight");
             }
@@ -96,7 +96,7 @@ static void downloadRecordChecks(const QUrl &endpoint,const QString &root,const 
         }
         require(savedBook.value("localBook")==extra,"full detail merge keeps nested local book extensions");
         position="pbr:/webkit?##epubcfi(/6/2!/4/2/1:3)";
-        mode(fault,"progress_at_2");
+        mode(fault,"record_progress_at_2");
         {
             WorkerGate gate(ClientWorkerCheck::executor(client),&client);
             require(until([&] { return gate.entered->load(); }),"hold the worker before preparing the new intent");
@@ -142,7 +142,7 @@ static void downloadRecordChecks(const QUrl &endpoint,const QString &root,const 
         require(wait(client,[&] { client.refreshDetail(); }),"refresh the selected remote edition before replacement");
         require(wait(client,[&] { client.downloadSelected(); }),"replace the fixture with different EPUB content");
         auto replaced=json(path);
-        require(replaced.value("sha256")!=original.value("sha256") && !replaced.contains("progress") &&
+        require(replaced.value("sha256")!=original.value("sha256") && !replaced.contains("progress") && !replaced.contains("otherProfiles") &&
                 replaced.value("fixtureExtension")==original.value("fixtureExtension") &&
                 replaced.value("book").toObject().value("localBook")==extra,"new content clears coordinates and keeps record and book extensions");
         replaced["progress"]=changed;

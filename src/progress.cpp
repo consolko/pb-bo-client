@@ -94,12 +94,20 @@ QString excerpt(const QDomElement &root, qint64 offset) {
     visit(visit, root);
     return result.simplified();
 }
+struct CfiTarget {
+    QDomNode node;
+    qint64 before = 0;
+    // Zero for an element. An odd step can address an empty chunk with no DOM node.
+    int textStep = 0;
+};
+
 // ponytail: simple steps and ID assertions only; extended assertions need a tested resolver.
-bool resolve(QDomElement root, const QString &path, QDomNode &target, qint64 &before, int &offset) {
+bool resolve(QDomElement root, const QString &path, CfiTarget &result) {
     static const QRegularExpression step("^([1-9][0-9]*)(?:\\[([A-Za-z0-9_.:-]+)\\])?(?::([0-9]+))?$");
     if (!path.startsWith('/')) return false;
     const auto steps=path.mid(1).split('/');
-    target=root; before=0; offset=0;
+    result = {root};
+    auto &[target, before, textStep] = result;
     for (int i=0;i<steps.size();++i) {
         auto m=step.match(steps[i]); bool ok=false;
         const int index=m.captured(1).toInt(&ok);
@@ -134,10 +142,10 @@ bool resolve(QDomElement root, const QString &path, QDomNode &target, qint64 &be
                 }
             }
             if (n!=wanted) return false;
-            offset=m.captured(3).isEmpty()?0:m.captured(3).toInt(&ok);
+            const int offset=m.captured(3).isEmpty()?0:m.captured(3).toInt(&ok);
             if ((!m.captured(3).isEmpty() && !ok) || offset>length) return false;
-            // Empty chunks have no DOM node. The parent is sufficient for context;
-            // the validated CFI retains the exact logical chunk and offset.
+            // Keep the parent for context without turning a gap into an element step.
+            textStep=index;
             if (!found.isNull()) target=found;
             before+=offset;
         }
@@ -444,26 +452,28 @@ bool epubPosition(const QString &path, const QString &cfi, double *percentage, Q
     if (!index) return false;
     const auto trim=qScopeGuard([&] { epubCache.trim(); });
     const auto root=index->package.document.documentElement();
-    QDomNode ref; qint64 unused=0; int offset=0;
-    if (!resolve(root,parts[0],ref,unused,offset) || tag(ref.toElement())!="itemref" || ref.parentNode()!=index->package.spine) return false;
-    const int chapter=index->spine.indexOf(ref.toElement());
+    CfiTarget ref;
+    if (!resolve(root,parts[0],ref) || ref.textStep || tag(ref.node.toElement())!="itemref" ||
+        ref.node.parentNode()!=index->package.spine) return false;
+    const int chapter=index->spine.indexOf(ref.node.toElement());
     if (chapter<0) return false;
-    const auto resource=index->package.resources.value(ref.toElement().attribute("idref"));
+    const auto resource=index->package.resources.value(ref.node.toElement().attribute("idref"));
     auto content=index->chapter(resource);
     if (content.isNull()) return false;
-    QDomNode target; qint64 before=0;
-    if (!resolve(content.documentElement(),start,target,before,offset)) return false;
+    CfiTarget target;
+    if (!resolve(content.documentElement(),start,target)) return false;
+    const auto before=target.before;
     if (!end.isEmpty()) {
-        QDomNode last; qint64 endBefore=0; int endOffset=0;
-        if (!resolve(content.documentElement(),end,last,endBefore,endOffset) || endBefore<before) return false;
+        CfiTarget last;
+        if (!resolve(content.documentElement(),end,last) || last.before<before) return false;
         const auto firstOrder=cfiOrder(start),lastOrder=cfiOrder(end);
         if (std::lexicographical_compare(lastOrder.begin(),lastOrder.end(),firstOrder.begin(),firstOrder.end())) return false;
     }
     if (context || resolved) {
-        QString heading; precedingHeading(content.documentElement(),target,heading);
+        QString heading; precedingHeading(content.documentElement(),target.node,heading);
         resolvedContext={{"chapter",heading},{"excerpt",excerpt(content.documentElement(), before)}};
     }
-    target.clear(); content.clear();
+    target.node.clear(); content.clear();
     if (percentage) {
         if (!index->estimate()) return false;
         const qint64 position=index->offsets[chapter]+before;
@@ -748,8 +758,9 @@ QString fbNative(const FbParagraph &p,qint64 offset) {
 struct FbLocation { int paragraph=-1; qint64 offset=0; };
 bool fbResolve(const FbBook &book,int section,const QString &path,FbLocation &location) {
     if (section<0 || section>=book.sections.size()) return false;
-    QDomNode target; qint64 before=0; int unused=0;
-    if (!resolve(book.sections[section].documentElement(),path,target,before,unused)) return false;
+    CfiTarget target;
+    if (!resolve(book.sections[section].documentElement(),path,target)) return false;
+    const auto before=target.before;
 #ifdef BOOKORBIT_TEST_HTTP
     QElapsedTimer search;
     search.start();
@@ -766,7 +777,8 @@ bool fbResolve(const FbBook &book,int section,const QString &path,FbLocation &lo
 #endif
         const auto &p = book.paragraphs[i];
         if (p.section != section || fileTaskCancelled()) break;
-        if (within(target,p.node)) {
+        if (target.textStep && p.sectionOffset>before) break;
+        if (within(target.node,p.node)) {
 #ifdef BOOKORBIT_TEST_HTTP
             progressCounters.fb2SearchNanos+=search.nsecsElapsed();
 #endif
@@ -774,7 +786,9 @@ bool fbResolve(const FbBook &book,int section,const QString &path,FbLocation &lo
             if (offset<0 || offset>p.length) return false;
             location={i,offset}; return true;
         }
-        if (target.isElement() && within(p.node,target)) { location={i,0}; return true; }
+        // Only a container element can select its first paragraph. A text gap
+        // outside a paragraph has no calibrated PocketBook word position.
+        if (!target.textStep && within(p.node,target.node)) { location={i,0}; return true; }
     }
     return false;
 }

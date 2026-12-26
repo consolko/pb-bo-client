@@ -6,6 +6,7 @@
 #include <functional>
 
 struct ClientWorkerCheck {
+    static QString uiContext(const Client &client) { return client.uiContext; }
     static FileExecutor &executor(Client &client) { return client.files; }
     static DownloadRegistry &registry(Client &client) { return client.registry; }
     static bool recentsIdle(const Client &client) { return !client.registry.loading() && !client.recentsScheduled && !client.recentsRequested; }

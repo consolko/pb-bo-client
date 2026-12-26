@@ -9,6 +9,58 @@
 #include <cstdlib>
 static void require(bool ok,const char *what) { if (!ok) { std::fprintf(stderr,"FAIL: %s\n",what); std::exit(1); } }
 static void write(const QString &path,const QByteArray &data) { QFile f(path); require(f.open(QIODevice::WriteOnly) && f.write(data)==data.size(),"write fixture"); }
+
+static void checkParagraphBoundaries(const QString &path, const QByteArray &prefix) {
+    const auto section = [&](const QByteArray &content) {
+        write(path, prefix + "<body><section>" + content + "</section></body></FictionBook>");
+    };
+    const auto unsupported = [&](const QString &cfi) {
+        QString native, point;
+        PositionInfo info;
+        require(!bookPosition(path, cfi, nullptr, &point, nullptr, &native, &info) &&
+                native.isEmpty() && point.isEmpty() && info.point.isEmpty(),
+                "FB2 paragraph gap cannot supply a position or a confirmed baseline");
+    };
+    const auto exact = [&](const QString &cfi, int offset, const QString &excerpt) {
+        const auto expected = QString("pbr:/word?page=0&offs=%1").arg(offset);
+        QString native;
+        QVariantMap original, restored;
+        require(bookPosition(path, cfi, nullptr, nullptr, &original, &native) && native == expected,
+                "FB2 paragraph and inline boundaries preserve the exact word offset");
+        const auto back = bookCfi(path, native);
+        require(sameBookPosition(path, cfi, back) && bookPosition(path, back, nullptr, nullptr, &restored) &&
+                original.value("excerpt") == excerpt && restored.value("excerpt") == excerpt,
+                "the native round trip addresses the expected text");
+    };
+
+    section("<p>First</p><p>Second</p>");
+    const QString first = "epubcfi(/6/2!/4/2/2/1:0)", second = "epubcfi(/6/2!/4/2/4/1:0)";
+    const QString gap = "epubcfi(/6/2!/4/2/3:0)";
+    require(!sameBookPosition(path, gap, first) && !sameBookPosition(path, gap, second),
+            "FB2 gap between paragraphs must not compare equal to either paragraph start");
+    unsupported(gap);
+    unsupported("epubcfi(/6/2!/4/2/1:0)");
+    unsupported("epubcfi(/6/2!/4/2/5:0)");
+    unsupported("epubcfi(/6/2!/4/2/3)");
+    unsupported("epubcfi(/6/2!/4/2,/3:0,/4/1:2)");
+    unsupported("epubcfi(/6/2!/4/2,/2/1:1,/3:0)");
+    exact("epubcfi(/6/2!/4/2)", 0, "First");
+    exact(first, 0, "First");
+    exact("epubcfi(/6/2!/4/2/2/1:5)", 5, "");
+    exact(second, 6, "Second");
+
+    section("<section><p>A😀</p><!--gap--><empty-line/><p>Б</p></section>");
+    unsupported("epubcfi(/6/2!/4/2/2/3:0)");
+    unsupported("epubcfi(/6/2!/4/2/2/5:0)");
+    exact("epubcfi(/6/2!/4/2/2/4)", 4, "");
+    exact("epubcfi(/6/2!/4/2/2/6/1:0)", 5, "Б");
+    section("<p><strong>A😀</strong><emphasis>Б</emphasis></p> <p>Last</p>");
+    unsupported("epubcfi(/6/2!/4/2/3:1)");
+    exact("epubcfi(/6/2!/4/2/2/3:0)", 3, "Б");
+    exact("epubcfi(/6/2!/4/2/4/1:0)", 5, "Last");
+    std::puts("PASS: FB2 paragraph gaps, inline boundaries and empty lines");
+}
+
 int main(int argc,char **argv) {
     QCoreApplication app(argc,argv);
     ProgressCacheScope progressCaches;
@@ -27,6 +79,8 @@ int main(int argc,char **argv) {
     }
     QTemporaryDir dir; require(dir.isValid(),"temporary directory"); const auto path=dir.path()+"/test.fb2";
     const QByteArray prefix="<?xml version=\"1.0\" encoding=\"utf-8\"?><FictionBook xmlns=\"http://www.gribuser.ru/xml/fictionbook/2.0\">";
+    checkParagraphBoundaries(dir.path()+"/boundaries.fb2",prefix);
+    if (qEnvironmentVariableIntValue("BOOKORBIT_CHECK_FB2_BOUNDARIES") == 1) return 0;
     const QByteArray body=R"(<body><title><p>Title</p></title><epigraph><p>Front</p></epigraph><section id="ch"><title><p>Chapter</p></title>
 <p id="text">A😀<strong id="b">Б е́</strong> tail<![CDATA[ data]]><!--comment--> end</p><empty-line/>
 <section><title><p>Nested</p></title><p>Last</p></section></section></body>

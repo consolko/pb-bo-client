@@ -110,7 +110,38 @@ ScrollView {
         }
         Text { objectName: "fileCheckResult"; text: appWindow.detailData.remoteFileChanged ? qsTranslate("BookOrbit", "The server file differs. Progress sync is paused") : appWindow.detailData.syncResult || ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * appWindow.u }
         Text { text: appWindow.detailData.hasConflict ? qsTranslate("BookOrbit", "The reader and BookOrbit have different positions. Choose which position to use.") : appWindow.detailData.pendingProgress ? qsTranslate("BookOrbit", "The incoming position has not been applied yet. Close all books in the built-in reader and sync again.") : ""; visible: !appWindow.detailData.remoteFileChanged && text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * appWindow.u }
-        ReaderButton { unit: appWindow.u; objectName: "redownloadButton"; text: qsTranslate("BookOrbit", "Download again"); visible: !!appWindow.detailData.remoteFileChanged; Layout.fillWidth: true; enabled: !client.busy && client.authenticated && !!appWindow.detailData.supported; onClicked: client.downloadSelected() }
+        ReaderButton {
+            unit: appWindow.u
+            objectName: "openPdfBackup"
+            text: qsTranslate("BookOrbit", "Open PDF backup")
+            visible: !!appWindow.detailData.hasPdfBackup
+            Layout.fillWidth: true
+            enabled: !client.busy
+            onClicked: client.openPdfBackup()
+        }
+        CheckBox {
+            id: replacePdfBackup
+            objectName: "replacePdfBackup"
+            text: qsTranslate("BookOrbit", "Replace backup with current PDF")
+            visible: !!appWindow.detailData.hasPdfBackup && !!appWindow.detailData.downloaded && !!appWindow.detailData.remoteFileChanged
+            enabled: !client.busy && client.authenticated && !!appWindow.detailData.supported
+            font.pixelSize: 16 * appWindow.u
+            implicitHeight: 44 * appWindow.u
+            onVisibleChanged: if (!visible) checked = false
+            onEnabledChanged: if (!enabled) checked = false
+            property int fileId: appWindow.detailData.fileId || 0
+            onFileIdChanged: checked = false
+        }
+        Text {
+            visible: replacePdfBackup.visible
+            text: replacePdfBackup.checked
+                ? qsTranslate("BookOrbit", "Only proceed if the current PDF opens correctly. A successful download will overwrite your backup.")
+                : qsTranslate("BookOrbit", "A new download will replace the current PDF and keep your backup.")
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            font.pixelSize: 14 * appWindow.u
+        }
+        ReaderButton { unit: appWindow.u; objectName: "redownloadButton"; text: qsTranslate("BookOrbit", "Download again"); visible: !!appWindow.detailData.remoteFileChanged; Layout.fillWidth: true; enabled: !client.busy && client.authenticated && !!appWindow.detailData.supported; onClicked: client.downloadSelected(replacePdfBackup.visible && replacePdfBackup.checked) }
         ReaderButton { unit: appWindow.u; objectName: "readReaderPosition"; text: qsTranslate("BookOrbit", "Read from reader position"); visible: !!appWindow.detailData.hasConflict && !!appWindow.detailData.readable && !!appWindow.detailData.downloaded; Layout.fillWidth: true; enabled: !client.busy; onClicked: client.openSelected(false) }
         ReaderButton { unit: appWindow.u; objectName: "reconcilePositions"; text: qsTranslate("BookOrbit", "Sync reading position"); visible: !!appWindow.detailData.canSync; Layout.fillWidth: true; enabled: !client.busy && client.authenticated; onClicked: client.syncSelected() }
         Text { text: appWindow.detailData.notice || ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * appWindow.u; color: "#444444" }

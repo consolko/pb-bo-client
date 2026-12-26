@@ -55,6 +55,8 @@ Client::Client(FileExecutor *executor, QUrl server, QString root, QObject *paren
       projection(*this), session(server, root), rootDir(root) {
     registry.changed = [this](const QString &id, const QJsonObject &before, const QJsonObject &record, bool fileChanged) {
         if (fileChanged) projection.forgetFile(id.toInt());
+        if (fileChanged || before["format"] != record["format"] || before["remoteFileChanged"] != record["remoteFileChanged"])
+            syncResults.remove(id);
         const auto oldId = before.value("bookId").toInt(), newId = record.value("bookId").toInt();
         if (conflictId == id && (oldId != newId || record.value("mergedInto").toInt() > 0)) dismissConflict();
         if (oldId > 0 && newId > 0 && newId != oldId) {
@@ -275,17 +277,21 @@ void Client::notifyOperation() {
 }
 
 
-void Client::setSyncResult(const QString &id, const UiMessage &text) {
-    if (syncResults.value(id) == text.toJson()) return;
-    syncResults[id] = text.toJson();
+void Client::setSyncResult(const QString &id, const QString &profile, const UiMessage &text) {
+    auto messages = syncResults.value(id).toObject();
+    if (messages.value(profile) == text.toJson()) return;
+    messages[profile] = text.toJson();
+    syncResults[id] = messages;
     invalidateBook(libraryBookId(registry.record(id)),false);
     if (catalog.detailBook().value("id") == registry.record(id)["bookId"] ||
         catalog.detailBook().value("selectedFile").toObject()["id"].toInt() == id.toInt()) detailPending=true;
 }
 
 void Client::clearSyncResult(const QString &id) {
-    if (!syncResults.contains(id)) return;
-    syncResults.remove(id);
+    auto messages = syncResults.value(id).toObject();
+    if (messages.take(readerProfile()).isUndefined()) return;
+    if (messages.isEmpty()) syncResults.remove(id);
+    else syncResults[id] = messages;
     invalidateBook(libraryBookId(registry.record(id)),false);
     if (catalog.detailBook().value("id") == registry.record(id)["bookId"]) detailPending=true;
 }
@@ -362,15 +368,15 @@ QVariantMap Client::fileSummary(const QJsonObject &book, LocalFiles *files) cons
     const auto file = book["selectedFile"].toObject();
     const auto edition = Edition::fromJson(file);
     const QString id = QString::number(edition.id.value);
-    const auto record = registry.record(id), progress = record["progress"].toObject();
+    const auto profile = readerProfile();
+    const auto record = registry.record(id), progress = registry.progressState(id, profile);
     const bool downloaded = !localFile(book, files).isEmpty();
-    const bool sameProfile=progress.contains("profile") && progress["profile"].toString()==readerProfile();
     const QString localFormat = downloaded ? record.value("format").toString("epub") : QString{};
     return {{"fileId", edition.id.value}, {"format", edition.format.toUpper()},
         {"downloaded", downloaded}, {"readable", edition.readable(localFormat)}, {"supportsPosition", edition.supportsPosition()},
         {"canSync", edition.canSync(localFormat)},
-        {"syncResult", UiMessage::fromJson(syncResults[id]).text()}, {"pendingProgress", sameProfile && progress["pending"].isObject()},
-        {"remoteFileChanged", record["remoteFileChanged"].toBool()}, {"hasConflict", sameProfile && progress["conflictRemote"].isObject()},
+        {"syncResult", UiMessage::fromJson(syncResults[id].toObject().value(profile)).text()}, {"pendingProgress", progress["pending"].isObject()},
+        {"remoteFileChanged", record["remoteFileChanged"].toBool()}, {"hasConflict", progress["conflictRemote"].isObject()},
         {"supported", edition.canDownload()}, {"downloadReason", downloadMessage(edition.downloadReason).text()},
         {"needsRepair", !record.isEmpty() && !downloaded}};
 }
@@ -553,21 +559,19 @@ void Client::setSyncFilter(const QString &value) {
 }
 
 QVariantMap Client::syncFileStatus(const QString &id, const QString &profile,LocalFiles *files) const {
-    const auto record=registry.record(id), progress=record["progress"].toObject();
-    const auto saved=record["syncStatus"].toObject();
-    const bool sameProfile=saved["profile"].toString()==profile;
-    const bool progressProfile=progress.contains("profile") && progress["profile"].toString()==profile;
-    QString state=sameProfile ? saved["state"].toString("unknown") : "unknown";
-    QString reason=sameProfile ? UiMessage::fromJson(saved.contains("message") ? saved["message"] : saved["text"]).text() : QString{};
+    const auto record=registry.record(id), progress=registry.progressState(id,profile);
+    const auto saved=DownloadRecord::profileState(record,DownloadRecord::Section::Status,profile);
+    QString state=saved["state"].toString("unknown");
+    QString reason=UiMessage::fromJson(saved.contains("message") ? saved["message"] : saved["text"]).text();
     const auto book=record["book"].toObject();
     const bool available=!localFile(book,files).isEmpty();
     if (record["remoteFileChanged"].toBool()) {
         state="file"; reason=QCoreApplication::translate("BookOrbit", "The server file differs. Download the new version before syncing positions.");
     } else if (!available) {
         state="file"; reason=QCoreApplication::translate("BookOrbit", "The local book file is missing or damaged. Download it again.");
-    } else if (progressProfile && progress["conflictRemote"].isObject()) state="conflict";
-    else if (progressProfile && progress["outgoing"].isObject()) state="uncertain";
-    else if (progressProfile && progress["pending"].isObject() && (state=="synced" || state=="unknown")) state="pending";
+    } else if (progress["conflictRemote"].isObject()) state="conflict";
+    else if (progress["outgoing"].isObject()) state="uncertain";
+    else if (progress["pending"].isObject() && (state=="synced" || state=="unknown")) state="pending";
     const QMap<QString,QString> labels{
         {"synced",QCoreApplication::translate("BookOrbit", "Synced")},{"conflict",QCoreApplication::translate("BookOrbit", "Positions differ")},{"reader",QCoreApplication::translate("BookOrbit", "Close the reader")},
         {"reader_unknown",QCoreApplication::translate("BookOrbit", "Could not check the reader")},{"network",QCoreApplication::translate("BookOrbit", "Waiting for network")},
@@ -581,7 +585,7 @@ QVariantMap Client::syncFileStatus(const QString &id, const QString &profile,Loc
     return {{"fileId",id.toInt()},{"filename",book["selectedFile"].toObject()["filename"].toString(record["filename"].toString())},
         {"format",record["format"].toString("epub").toUpper()},{"sizeLabel",fileSizeLabel(record["bytes"])},
         {"state",state},{"label",labels[state]},{"reason",reason},{"available",available},
-        {"checkedAt",sameProfile && at.isValid() ? at.toString("dd.MM.yyyy HH:mm") : QString{}}};
+        {"checkedAt",at.isValid() ? at.toString("dd.MM.yyyy HH:mm") : QString{}}};
 }
 
 
@@ -621,7 +625,8 @@ void Client::prepareConflict(const QString &id,const QString &local,const QJsonO
         }
         if (conflictId==id && conflictLocal==local &&
             conflictRemote==remote && registry.record(id)["sha256"]==record["sha256"] &&
-            registry.record(id)["progress"]==record["progress"] && fileStamp(path)==result.second) {
+            registry.progressState(id,profile)==DownloadRecord::profileState(record,DownloadRecord::Section::Progress,profile) &&
+            fileStamp(path)==result.second) {
             const bool other=hasPageNumber(remote) || hasOtherCoordinates(remote);
             conflictPreview=result.first; conflictStamp=result.second; conflictDigest=record["sha256"].toString();
             positionChoices=result.first;
@@ -662,14 +667,15 @@ void Client::prepareConflict(const QString &id,const QString &local,const QJsonO
 void Client::inspectConflict(int fileId) {
     if (busy()) return;
     const QString id=QString::number(fileId);
-    const auto progress=registry.record(id)["progress"].toObject();
-    if (!progress["conflictRemote"].isObject() || progress["profile"].toString()!=readerProfile()) return;
+    const auto progress=registry.progressState(id,readerProfile());
+    if (!progress["conflictRemote"].isObject()) return;
     prepareConflict(id,progress["conflictLocal"].toString(),progress["conflictRemote"].toObject(),progress["profile"].toString());
 }
 
 QVariantMap Client::detail() const {
     if (catalog.detailBook().isEmpty()) return {};
     auto result = catalog.detailBook().toVariantMap();
+    result["hasPdfBackup"] = !pdfBackupPath(catalog.detailBook()).isEmpty();
     const auto summary = bookSummary(catalog.detailBook());
     for (auto it = summary.begin(); it != summary.end(); ++it) result[it.key()] = it.value();
     result["notice"] = catalog.detailMessage().text();
@@ -742,14 +748,29 @@ void Client::selectFile(int fileId) {
     emit detailChanged(); emit feedbackChanged(); publishDataChanges();
 }
 
-void Client::downloadSelected() {
+void Client::downloadSelected(bool replacePdfBackup) {
     if (busy() || catalog.detailBook().isEmpty()) return;
     if (!authenticated()) { finish(uiMessage("sign_in_to_download"), false, "download"); return; }
-    downloadBook(catalog.detailBook());
+    downloadBook(catalog.detailBook(), true, false, replacePdfBackup ?
+                 DownloadJob::PdfBackup::ReplaceWithCurrent : DownloadJob::PdfBackup::Preserve);
 }
 
 void Client::openSelected(bool applyIncoming) {
     if (!busy() && !catalog.detailBook().isEmpty()) openBook(catalog.detailBook(), applyIncoming);
+}
+
+QString Client::pdfBackupPath(const QJsonObject &book) const {
+    const auto id = QString::number(book.value("selectedFile").toObject().value("id").toInt());
+    const auto record = registry.record(id);
+    const auto backup = record.value("previousPdf").toObject();
+    if (record.value("bookId") != book.value("id") || record.value("format") != "pdf" ||
+        backup.value("format") != "pdf") return {};
+    const auto path = RegistryStorage::availableRecord(registry.scope(), id, backup);
+    return path == registry.recordFile(id, record) ? QString{} : path;
+}
+
+void Client::openPdfBackup() {
+    if (!busy() && !catalog.detailBook().isEmpty()) openBook(catalog.detailBook(), false, OpenCopy::PdfBackup);
 }
 
 void Client::syncSelected() {
@@ -776,7 +797,7 @@ QVariantMap Client::backFromCollection() { return catalog.backFromCollection(); 
 
 void Client::finish(UiMessage text, bool success, const QString &operation) {
     if (!success && std::holds_alternative<RetryCatalog>(retryCommand) && catalog.failDetail(text)) detailPending = true;
-    if (!success && feedbackFileId > 0) setSyncResult(QString::number(feedbackFileId), text);
+    if (!success && feedbackFileId > 0) setSyncResult(QString::number(feedbackFileId), readerProfile(), text);
     logEvent(operation, success ? 0 : 1);
     setFeedback(std::move(text), success);
     publishResult(operation, success, operation == "download" || operation == "open" ? feedbackBookId : 0);
@@ -1010,7 +1031,7 @@ void Client::download(int index) {
     downloadBook(visible[index].toObject());
 }
 
-void Client::downloadBook(const QJsonObject &book, bool renew, bool refetch) {
+void Client::downloadBook(const QJsonObject &book, bool renew, bool refetch, DownloadJob::PdfBackup backup) {
     if (busy() || downloadJob) return;
     startFileOperation();
     beginFeedback("book",book["id"].toInt(),book["selectedFile"].toObject()["id"].toInt());
@@ -1031,7 +1052,7 @@ void Client::downloadBook(const QJsonObject &book, bool renew, bool refetch) {
         downloadJob.release()->deleteLater();
         finishDownload(std::move(result), dialogGeneration);
     };
-    downloadJob->start(book,downloadDirectory(),renew,refetch);
+    downloadJob->start(book,downloadDirectory(),renew,refetch,backup);
 }
 
 void Client::finishDownload(DownloadJob::Result result, quint64 dialogGeneration) {
@@ -1066,10 +1087,16 @@ void Client::open(int index, bool applyIncoming) {
     openBook(visible[index].toObject(), applyIncoming);
 }
 
-void Client::openBook(const QJsonObject &book, bool applyIncoming) {
+void Client::openBook(const QJsonObject &book, bool applyIncoming, OpenCopy copy) {
     beginFeedback("book",book["id"].toInt(),book["selectedFile"].toObject()["id"].toInt());
-    const auto path = localFile(book);
+    const bool backup = copy == OpenCopy::PdfBackup;
+    const auto path = backup ? pdfBackupPath(book) : localFile(book);
     if (path.isEmpty()) {
+        if (backup) {
+            detailPending = true;
+            finish(uiMessage("pdf_backup_unavailable"), false, "open");
+            return;
+        }
         const int id=book["selectedFile"].toObject()["id"].toInt();
         projection.forgetFile(id); invalidateBook(book["id"].toInt());
         detailPending=detailPending || detailVisible(); finish(uiMessage("download_the_book_first"), false, "open"); return;
@@ -1082,12 +1109,21 @@ void Client::openBook(const QJsonObject &book, bool applyIncoming) {
     startFileOperation();
     message =uiMessage("checking_the_book_file"); notifyOperation(); emit feedbackChanged();
     const auto context=fileContext(id,path);
-    fileTask=files.submit(this,[path](const FileCancellation &cancel) {
-        const auto stamp=fileStamp(path); const auto digest=cachedDigest(path,cancel);
+    fileTask=files.submit(this,[path,backup](const FileCancellation &cancel) {
+        const auto stamp=fileStamp(path);
+        const auto digest=backup ? digestFile(path,cancel) : cachedDigest(path,cancel);
         return std::make_pair(digest,stamp);
-    },[this,book,applyIncoming,path,id,context](const auto &result,bool cancelled) {
+    },[this,book,applyIncoming,path,id,context,backup](const auto &result,bool cancelled) {
         if (!acceptFileContext(context,result.second) || cancelled) return;
-        if (result.first != context.record["sha256"].toString().toLatin1()) {
+        if (backup) {
+            const auto saved = context.record.value("previousPdf").toObject();
+            if (registry.record(id).value("previousPdf") != saved || pdfBackupPath(book) != path ||
+                result.first != saved.value("sha256").toString().toLatin1()) {
+                detailPending = true;
+                finish(uiMessage("pdf_backup_unavailable"), false, "open");
+                return;
+            }
+        } else if (result.first != context.record["sha256"].toString().toLatin1()) {
             auto record = registry.record(id);
             record["invalid"] = true;
             if (!registry.saveRecord(id, record)) registry.storeRecord(id, record);
@@ -1098,16 +1134,15 @@ void Client::openBook(const QJsonObject &book, bool applyIncoming) {
             finish(uiMessage("the_book_is_not_registered_in_the_library_yet_wait_and_tap_read_again"), false, "open");
             return;
         }
-        auto record = registry.record(id);
-        auto sync = record["progress"].toObject();
+        const auto sync = registry.progressState(id, readerProfile());
         const auto pending = sync["pending"].toObject();
-        if (applyIncoming && sync.value("profile")==readerProfile() && !pending.isEmpty()) {
+        if (applyIncoming && !pending.isEmpty()) {
             finish(uiMessage("the_incoming_position_has_not_been_applied_yet_sync_the_position_8547d4"),false,"open");
             return;
         }
 
         const bool ok = openReader(path);
-        if (ok) rememberFile(book);
+        if (ok && !backup) rememberFile(book);
         finish(ok ? uiMessage("opening_in_the_built_in_reader") : uiMessage("could_not_start_the_reader"), ok, "open");
     });
 }
@@ -1343,7 +1378,7 @@ void Client::verifyBook(const QString &id, UiMessage text) {
     verificationJob->changed = [this](UiMessage text) { showJobMessage(std::move(text)); };
     verificationJob->refreshed = [this](bool active) { jobRefreshed(active); };
     verificationJob->logEvent = [this](const QString &event, int code, int http) { logEvent(event, code, http); };
-    verificationJob->completed = [this, id](LibraryVerificationJob::Result result) {
+    verificationJob->completed = [this, id, profile = readerProfile()](LibraryVerificationJob::Result result) {
         verificationJob.release()->deleteLater();
         if (result.unauthorized) invalidateSession();
         using Outcome = LibraryVerificationJob::Outcome;
@@ -1352,7 +1387,7 @@ void Client::verifyBook(const QString &id, UiMessage text) {
             result.outcome == Outcome::Cancelled ? File::Cancelled :
             result.outcome == Outcome::Match ? File::Success :
             result.outcome == Outcome::Different ? File::Different : File::Error;
-        if (status != File::Stale && status != File::Cancelled) setSyncResult(id, result.message);
+        if (status != File::Stale && status != File::Cancelled) setSyncResult(id, profile, result.message);
         setFeedback(std::move(result.message), status == File::Success);
         logEvent(status == File::Different ? "verify-different" : "verify", status == File::Success ? 0 : 1);
         batch.fileFinished(status);
@@ -1451,7 +1486,7 @@ void Client::finishSync(const QString &id, ProgressSyncJob::Origin origin, Progr
         prepareConflict(id, conflict.local, conflict.remote, conflict.profile, conflict.previews, conflict.stamp);
     }
     if (result.fileCurrent && result.outcome != ProgressSyncJob::Outcome::NoRemoteProgress)
-        setSyncResult(id, result.message);
+        setSyncResult(id, result.profile, result.message);
     const bool success = result.success();
     setFeedback(std::move(result.message), success);
     logEvent("progress", success ? 0 : 1);

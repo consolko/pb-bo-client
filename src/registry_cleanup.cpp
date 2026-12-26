@@ -33,7 +33,7 @@ bool absent(const QString &path) {
 
 struct RegistryCleanup::Transfer {
     QString id;
-    Candidate journal, next, previous, staging;
+    Candidate journal, next, previous, staging, retiredPdf;
     QJsonObject replacement, original;
 };
 
@@ -41,6 +41,8 @@ struct RegistryCleanup::Candidates {
     QList<Transfer> transfers;
     QList<std::pair<QString, Candidate>> orphans;
     QHash<QString, Proof> selected;
+    QSet<QString> retiringPdfs;
+    bool pendingPdfCheck = false;
 
     bool journalsUnchanged(const QString &scope) const {
         const auto directory = scope + "/transfers";
@@ -127,15 +129,30 @@ RegistryCleanup::Candidates RegistryCleanup::discover(const Context &context, co
         const auto next = data["next"].toObject(), previous = data["previous"].toObject();
         const auto future = recordPath(scope, id, next);
         const auto old = previous.isEmpty() ? QString{} : recordPath(scope, id, previous);
+        const auto older = data["retiredPdf"].toObject();
+        const auto retired = older.isEmpty() ? QString{} : recordPath(scope, id, older);
+        if (data.contains("retiredPdf") && (previous["format"] != "pdf" || older["format"] != "pdf" ||
+            retired.isEmpty() || retired == old || retired == future)) return {};
         const auto stem = name.chopped(5);
         if (future.isEmpty() || (!previous.isEmpty() && old.isEmpty()) ||
             !stem.startsWith(id + "-") || QUuid::fromString(stem.mid(id.size() + 1)).isNull() ||
             next["filename"].toString() != stem + "." + next["format"].toString()) return {};
         const auto staging = scope + "/" + stem + ".part";
-        result.transfers.append({id, journal, Candidate(future), Candidate(old), Candidate(staging), next, previous});
+        Candidate backup(retired);
+        if (backup.stamp.valid) {
+            // A user could have edited the old recovery file in the meantime.
+            // Only the worker may read the entire file. A missing proof keeps
+            // both its journal and its name protected from the orphan sweep.
+            if (!cancel) result.pendingPdfCheck = true;
+            if (!cancel || backup.stamp.bytes != older["bytes"].toDouble() ||
+                digestFile(retired, cancel) != older["sha256"].toString().toLatin1()) backup.stamp = {};
+        }
+        result.transfers.append({id, journal, Candidate(future), Candidate(old), Candidate(staging),
+                                 backup, next, previous});
         protectedPaths.insert(future);
         protectedPaths.insert(old);
         protectedPaths.insert(staging);
+        if (!retired.isEmpty()) result.retiringPdfs.insert(retired);
     }
 
     // Only the private account directory can be swept without a transfer journal.
@@ -148,7 +165,8 @@ RegistryCleanup::Candidates RegistryCleanup::discover(const Context &context, co
         const auto id = match.captured(1), uuid = match.captured(2), format = match.captured(3);
         if (!RegistryStorage::validId(id) || (!uuid.isEmpty() && QUuid::fromString(uuid).isNull())) continue;
         const auto path = directory.filePath(name);
-        if (protectedPaths.contains(path) || path == recordPath(scope, id, context.records.value(id).toObject())) continue;
+        if (protectedPaths.contains(path) || result.retiringPdfs.contains(path) ||
+            path == recordPath(scope, id, context.records.value(id).toObject())) continue;
         if (format == "part") {
             if (uuid.isEmpty()) continue;
         } else {
@@ -175,8 +193,9 @@ void RegistryCleanup::run(const QString &verifiedFile) {
     if (std::exchange(justCommitted, false)) {
         // Keep the existing download contract: release a closed, superseded
         // copy before returning to the UI when its replacement is already proven.
-        apply(context, discover(context, {}));
-        return;
+        const auto candidates = discover(context, {});
+        apply(context, candidates);
+        if (!candidates.pendingPdfCheck || running()) return;
     }
     submit(context, [context](const FileCancellation &cancel) { return discover(context, cancel); },
            [this](const Context &live, const Candidates &result) {
@@ -229,7 +248,15 @@ void RegistryCleanup::apply(const Context &context, const Candidates &candidates
         if (path.isEmpty() || absent(path)) return true;
         // A validated filename always starts with its fileId. Only this record
         // could reference the candidate, including in a shared book directory.
-        if (recordPath(scope, id, context.records.value(id).toObject()) == path) return false;
+        const auto record = context.records.value(id).toObject();
+        if (recordPath(scope, id, record) == path) return false;
+        // A recovery copy remains referenced after the transfer journal is
+        // retired. This also covers private orphan sweeps on subsequent starts.
+        const auto backup = record.value("previousPdf").toObject();
+        if (backup.value("format") == "pdf" && recordPath(scope, id, backup) == path) return true;
+        // A superseded transfer can also name this file as its previous
+        // edition. Only the retirement entry carries the fresh digest proof.
+        if (candidates.retiringPdfs.contains(path) && (!transfer || transfer->retiredPdf.path != path)) return false;
         return candidate.unchanged() && readerFileState(path) == ReaderFileState::Closed &&
                safe(id, transfer) && candidate.unchanged() && ::unlink(QFile::encodeName(path)) == 0;
     };
@@ -239,6 +266,8 @@ void RegistryCleanup::apply(const Context &context, const Candidates &candidates
         const auto selected = recordPath(scope, id, record);
         const bool registered = selected == transfer.next.path;
         const bool superseded = !selected.isEmpty() && !registered && selected != transfer.previous.path;
+        if (registered && !transfer.retiredPdf.path.isEmpty() &&
+            record.value("previousPdf").toObject() != transfer.original) continue;
         if (blockedTransfers.contains(transfer.journal.path) || !transfer.journal.unchanged() ||
             (!transfer.original.isEmpty() && selected.isEmpty())) continue;
         if (!record.isEmpty()) {
@@ -254,7 +283,10 @@ void RegistryCleanup::apply(const Context &context, const Candidates &candidates
         const bool nextRemoved = registered || removeUnused(id, transfer.next, &transfer);
         const bool oldRemoved = selected == transfer.previous.path || removeUnused(id, transfer.previous, &transfer);
         const bool partRemoved = removeUnused(id, transfer.staging, &transfer);
-        if (nextRemoved && oldRemoved && partRemoved && safe(id, &transfer)) {
+        // A failed attempt still needs both the current PDF and its backup.
+        const bool retired = (!registered && !superseded) || selected == transfer.retiredPdf.path ||
+                             removeUnused(id, transfer.retiredPdf, &transfer);
+        if (nextRemoved && oldRemoved && partRemoved && retired && safe(id, &transfer)) {
             retire(context, transfer);
             return;
         }
@@ -267,7 +299,7 @@ void RegistryCleanup::apply(const Context &context, const Candidates &candidates
 
 void RegistryCleanup::retire(const Context &context, const Transfer &transfer) {
     QSet<QString> directories;
-    for (const auto &path : {transfer.next.path, transfer.previous.path, transfer.staging.path})
+    for (const auto &path : {transfer.next.path, transfer.previous.path, transfer.staging.path, transfer.retiredPdf.path})
         if (!path.isEmpty()) directories.insert(QFileInfo(path).absolutePath());
     const auto id = transfer.id;
     const auto record = context.records.value(id);

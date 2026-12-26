@@ -42,6 +42,28 @@ def changed_epub():
     return output.getvalue()
 
 
+def alternate_file(mode):
+    """Keep the edition metadata and download for file 101 in sync."""
+    if mode == "record_progress_at_2":
+        from audit_fixtures import archive
+        return archive()  # The EPUB in fixtures/download_records/current.
+    if mode == "audit_zip_file":
+        from audit_fixtures import ordinary_zip
+        return ordinary_zip()
+    if mode == "audit_new_file":
+        return changed_epub()
+    if mode == "audit_shifted":
+        output = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(epub(1))) as source, zipfile.ZipFile(output, "w") as target:
+            for entry in source.infolist():
+                raw = source.read(entry)
+                if entry.filename == "chapter.xhtml":
+                    raw = raw.replace(b"</h1>", b"</h1><p>New opening paragraph.</p>", 1)
+                target.writestr(entry, raw)
+        return output.getvalue()
+    return None
+
+
 def cover(number):
     """Small deterministic PNG cover; no image library needed by the fixture."""
     w, h = 160, 240
@@ -283,12 +305,18 @@ class Handler(BaseHTTPRequestHandler):
                 file["sizeBytes"] = sizes[case]
             if case == "unknown":
                 file["format"] = "unknown"
+            if case == "different_format":
+                file["format"] = "FB2"
+            if case == "supplementary":
+                file["role"] = "supplementary"
             if case == "second":
                 file["id"] = 102
             if case in ("stream_limit", "stream_over"):
                 file.update(id=205, format="m4b")
             book = {"id": 1, "title": "File policy", "authors": [], "hasCover": False,
                     "files": [] if case == "empty" else [file]}
+            if case == "duplicate":
+                book["files"].append(dict(file, role="supplementary"))
             if path.endswith("/query"):
                 return self.send(200, {"items": [book], "total": 1, "page": 0, "size": 10})
             return self.send(200, book)
@@ -374,9 +402,7 @@ class Handler(BaseHTTPRequestHandler):
             if mode == "long_ui":
                 book.update(title="Очень длинное название книги "*20, authors=[{"name":"Автор с длинным именем "+str(i)} for i in range(8)],
                             genres=["Жанр "+str(i) for i in range(50)], publisher="Длинное издательство "*20)
-            if mode in ("audit_new_file", "audit_zip_file"):
-                from audit_fixtures import ordinary_zip
-                raw = changed_epub() if mode == "audit_new_file" else ordinary_zip()
+            if book_id == 1 and (raw := alternate_file(mode)) is not None:
                 book["files"] = [dict(entry, sizeBytes=len(raw)) if entry["id"] == 101 else entry for entry in book["files"]]
             if mode == "record_patch":
                 book["serverOnly"] = "outside offline schema"
@@ -393,6 +419,12 @@ class Handler(BaseHTTPRequestHandler):
         if extra and self.command == "GET":
             fmt, raw = EXTRA_FILES[int(extra[1])]
             if mode == "invalid_content": raw = b"x"*len(raw)
+            if fmt == "pdf":
+                if mode == "pdf_padding": raw = b"%PDF-" + b" " * (len(raw) - 5)
+                if mode == "pdf_bad_xref": raw = raw.replace(b"\nxref\n", b"\nxxxx\n")
+                if mode == "pdf_truncated": raw = raw[:-12]
+                if mode == "pdf_revised": raw = raw.replace(b"PDF test", b"PDF edit")
+                if mode == "pdf_updated": raw = raw.replace(b"PDF test", b"PDF next")
             return self.send(200, raw, {"pdf":"application/pdf", "fb2":"application/xml", "epub":"application/epub+zip"}.get(fmt, "application/octet-stream"))
         if path == "/api/v1/books/query" and self.command == "POST":
             if mode == "malformed":
@@ -439,9 +471,8 @@ class Handler(BaseHTTPRequestHandler):
             if mode == "html_error" and match[1] == "101":
                 return self.send(200, b"<html>Login required</html>", "text/html")
             raw = epub(9 if mode in ("changed", "book_merged_changed") and match[1] == "101" else int(match[1])-100)
-            if match[1] == "101" and mode in ("audit_new_file", "audit_zip_file"):
-                from audit_fixtures import ordinary_zip
-                raw = changed_epub() if mode == "audit_new_file" else ordinary_zip()
+            if match[1] == "101":
+                raw = alternate_file(mode) or raw
             if mode == "slow":
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(raw)))
@@ -491,6 +522,9 @@ class Handler(BaseHTTPRequestHandler):
             ids = [number]
             self.prepare_progress(number, mode, fault)
         items = [self.server.progress.get(file_id, progress_entry(file_id)) for file_id in ids]
+        if mode == "fb2_boundary" and ids == [202]:
+            # Only this response points into the gap between the title and the paragraph.
+            items = [progress_entry(202, "epubcfi(/6/2!/4/2/3:0)", 20)]
         if mode == "progress_wrong_file":
             items[0] = dict(items[0], fileId=9999)
         if mode == "progress_bad_entry":
@@ -501,7 +535,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def prepare_progress(self, file_id, mode, fault):
         progress = self.server.progress
-        at = re.fullmatch(r"progress_at_(\d+)(_seconds)?", mode)
+        at = re.fullmatch(r"(?:record_)?progress_at_(\d+)(_seconds)?", mode)
         if at:
             progress[file_id] = progress_entry(file_id, f"epubcfi(/6/2!/4/{at[1]}/1)", 40,
                                                seconds=12.5 if at[2] else None)
@@ -538,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
                 fault.write_text("")
 
     def write_progress(self, mode, fault, body):
+        if mode == "reject_put_before_save":
+            return self.send(503, {})
         writes = body.get("writes")
         if (set(body) != {"writes"} or not isinstance(writes, list) or not 1 <= len(writes) <= 25
                 or not all(valid_text_write(write) for write in writes)

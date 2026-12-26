@@ -16,6 +16,7 @@ class DownloadRegistry;
 class DownloadJob : public QObject {
 public:
     enum class Phase { Preparing, Metadata, Refreshing, Receiving, Checking, Staging, Moving, Committing, Finished };
+    enum class PdfBackup { Preserve, ReplaceWithCurrent };
     struct Result {
         QJsonObject book;
         QString path;
@@ -29,7 +30,7 @@ public:
 
     DownloadJob(BookOrbitSession &session, FileExecutor &executor, DownloadRegistry &registry, QObject *parent = nullptr);
     ~DownloadJob() override;
-    void start(QJsonObject book, QString directory, bool renew, bool refetch);
+    void start(QJsonObject book, QString directory, bool renew, bool refetch, PdfBackup backup = PdfBackup::Preserve);
     void cancel();
     Phase phase() const { return state; }
     bool cancellable() const { return state != Phase::Committing && state != Phase::Finished; }
@@ -55,7 +56,7 @@ private:
     void readBody();
     void bodyFinished();
     void checkPrevious();
-    void previousChecked(const QByteArray &digest);
+    void previousChecked(const QByteArray &digest, bool backupIntact);
     void stage();
     void promote(const FileStamp &stamp);
     void commit(const FileStamp &stamp);
@@ -66,6 +67,7 @@ private:
     FileExecutor &files;
     DownloadRegistry &registry;
     Phase state = Phase::Preparing;
+    PdfBackup pdfBackup = PdfBackup::Preserve;
     Result result;
     Edition edition;
     QJsonObject previous, record;

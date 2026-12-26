@@ -2,6 +2,7 @@
 #include <QJsonArray>
 #include <QHash>
 #include <QTextDocument>
+#include <utility>
 
 namespace DownloadRecord {
 QJsonObject update(QJsonObject local, const QJsonObject &fields, const QStringList &remove) {
@@ -82,11 +83,94 @@ QJsonObject mergeBook(const QJsonObject &local, const QJsonObject &server) {
     return result;
 }
 
+// Keep the last writer in the legacy slot. Progress and status can be written
+// independently (including on failure), so each section has its own owner.
+static QString sectionKey(Section section) {
+    return section == Section::Progress ? "progress" : "syncStatus";
+}
+
+static QJsonObject otherProfiles(const QJsonObject &record) {
+    const auto others = record.value("otherProfiles").toObject();
+    // Older clients may copy extensions verbatim when replacing an edition.
+    if (others.value("sha256") != record.value("sha256") ||
+        others.value("format") != record.value("format").toString("epub")) return {};
+    return others;
+}
+
+QJsonObject profileState(const QJsonObject &record, Section section, const QString &profile) {
+    const auto key = sectionKey(section);
+    const auto current = record.value(key).toObject();
+    if (current.value("profile") == profile) return current;
+    const auto saved = otherProfiles(record).value(key).toObject().value(profile).toObject();
+    return saved.value("profile") == profile ? saved : QJsonObject{};
+}
+
+void setProfileState(QJsonObject &record, Section section, const QString &profile, QJsonObject state) {
+    const auto key = sectionKey(section);
+    const auto current = record.value(key).toObject();
+    const auto owner = current.value("profile");
+    auto others = otherProfiles(record);
+    auto entries = others.value(key).toObject();
+    if (owner.isString()) {
+        if (owner != profile) entries.insert(owner.toString(), current);
+    } else if (!current.isEmpty()) {
+        // A missing owner is not the empty string reported by U634 when
+        // profiles are disabled. Keep the legacy data without applying it.
+        auto unassigned = others.value("unassigned").toObject();
+        unassigned[key] = current;
+        others["unassigned"] = unassigned;
+    }
+    entries.remove(profile);
+    if (entries.isEmpty()) others.remove(key);
+    else others[key] = entries;
+    if (others.isEmpty()) record.remove("otherProfiles");
+    else {
+        others["sha256"] = record.value("sha256");
+        others["format"] = record.value("format").toString("epub");
+        record["otherProfiles"] = others;
+    }
+    state["profile"] = profile;
+    record[key] = state;
+}
+
+void clearFileErrors(QJsonObject &record) {
+    // A verified repair applies to the file in every profile, but does not
+    // acknowledge anybody's pending operation, conflict or network error.
+    const auto clear = [](QJsonObject &parent, const QString &key) {
+        const auto status = parent.value(key).toObject();
+        if (status.value("state") == "file")
+            parent[key] = update(status, {}, {"state", "at", "text", "message"});
+    };
+    clear(record, "syncStatus");
+    auto others = otherProfiles(record);
+    auto statuses = others.value("syncStatus").toObject();
+    if (statuses.isEmpty()) return;
+    for (const auto &owner : statuses.keys()) clear(statuses, owner);
+    others["syncStatus"] = statuses;
+    record["otherProfiles"] = others;
+}
+
+QJsonObject withoutIntent(QJsonObject state) {
+    state.remove("pending");
+    state.remove("pendingLocal");
+    state.remove("outgoing");
+    return state;
+}
+
+QJsonObject withIntent(QJsonObject state, const ProgressIntent &intent) {
+    state = withoutIntent(std::move(state));
+    if (const auto *incoming = std::get_if<ApplyRemote>(&intent)) {
+        state["pending"] = incoming->remote;
+        state["pendingLocal"] = incoming->local;
+    } else state["outgoing"] = std::get<Upload>(intent).outgoing;
+    return state;
+}
+
 QJsonObject confirmedProgress(const QJsonObject &state, const QString &profile,
                               const QString &local, const QJsonObject &remote) {
     const auto current=state.value("profile")==profile ? state : QJsonObject{};
-    return update(current,{{"profile",profile},{"localBase",local},{"remoteBase",remote}},
-                  {"pending","pendingLocal","outgoing","conflictLocal","conflictRemote"});
+    return update(withoutIntent(current),{{"profile",profile},{"localBase",local},{"remoteBase",remote}},
+                  {"conflictLocal","conflictRemote"});
 }
 
 QJsonObject RegisteredCopy::record(const QJsonObject &previous,const QJsonObject &book) const {
@@ -99,8 +183,12 @@ QJsonObject RegisteredCopy::record(const QJsonObject &previous,const QJsonObject
                          {"sha256",digest},{"bytes",bytes}};
     if (!directory.isEmpty()) identity["directory"]=directory;
     auto result=update(sameEdition ? previous : QJsonObject{},identity,
-                       {"directory","invalid","remoteFileChanged","mergedInto","syncStatus"});
-    if (!sameCopy) result.remove("progress");
+                       {"directory","invalid","remoteFileChanged","mergedInto"});
+    if (!sameCopy) {
+        result.remove("progress");
+        result.remove("syncStatus");
+        result.remove("otherProfiles");
+    } else clearFileErrors(result);
     result["book"]=mergeBook(sameBook ? previous.value("book").toObject() : QJsonObject{},book);
     return result;
 }

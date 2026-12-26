@@ -24,6 +24,20 @@ QJsonArray bookFiles(const QJsonObject &book) {
     return result;
 }
 
+// Unlike the catalog projection, a write or rebind must reject duplicate IDs
+// even if one of the duplicates would be filtered out by format or role.
+QJsonObject uniqueBookFile(const QJsonObject &book, FileId id) {
+    if (id.value <= 0) return {};
+    QJsonObject selected;
+    for (const auto value : book.value("files").toArray()) {
+        const auto candidate = value.toObject();
+        if (FileId::fromJson(candidate.value("id")).value != id.value) continue;
+        if (!selected.isEmpty()) return {};
+        selected = candidate;
+    }
+    return selected;
+}
+
 FileId FileId::fromJson(const QJsonValue &value) {
     return {positiveId(value) ? value.toInt() : 0};
 }

@@ -112,6 +112,7 @@ inline const QMap<QString, const char *> &messageSources() {
         {"invalid_archive_checksum", QT_TRANSLATE_NOOP("BookOrbit", "Invalid archive checksum.")},
         {"invalid_book_record", QT_TRANSLATE_NOOP("BookOrbit", "Invalid book record")},
         {"invalid_downloaded_book_record", QT_TRANSLATE_NOOP("BookOrbit", "Invalid downloaded book record")},
+        {"pdf_backup_unavailable", QT_TRANSLATE_NOOP("BookOrbit", "The PDF backup is missing or has changed.")},
         {"invalid_progress_response_expected_a_cfi_and_a_percentage_from_0_2d14d6", QT_TRANSLATE_NOOP("BookOrbit", "Invalid progress response: expected a CFI and a percentage from 0 to 100. Progress was kept unchanged.")},
         {"language_saved", QT_TRANSLATE_NOOP("BookOrbit", "Language saved.")},
         {"loading_catalog", QT_TRANSLATE_NOOP("BookOrbit", "Loading catalog…")},

@@ -199,8 +199,23 @@ int main(int argc,char **argv) {
         require(readerPosition(path,&position),"read restored native FB2 position");
         std::fprintf(stderr,"FB2 native=%s status=%s\n",qPrintable(position),qPrintable(c.status()));
         require(bookCfi(path,position)=="epubcfi(/6/2!/4/2/4/1:4)","first download restores exact server CFI through native setter");
+        QVariantMap restoreContext;
+        require(bookPosition(path,bookCfi(path,position),nullptr,nullptr,&restoreContext) &&
+                restoreContext["excerpt"].toString().startsWith("отдельный файл FB2"),
+                "native FB2 readback starts at the expected text fragment");
         require(readerFileState(path)==ReaderFileState::Closed,"restoration does not open the reader");
         require(c.syncBooks().first().toMap()["state"]=="synced","restoration persists synchronized state");
+        const auto &registry=ClientWorkerCheck::registry(c);
+        const auto baseline=registry.progressState("202",readerProfile());
+        mode("fb2_boundary");
+        bool completed=false;
+        require(!waitForClient(c,[&] { c.syncFile(202); },&completed) && completed &&
+                c.status()==uiMessage("could_not_match_the_server_cfi_to_this_book_progress_was_kept_unchanged").text(),
+                "reject ambiguous FB2 paragraph gap before native synchronization");
+        QString afterGap;
+        require(!baseline.isEmpty() && registry.progressState("202",readerProfile())==baseline &&
+                readerPosition(path,&afterGap) && afterGap==position && readerFileState(path)==ReaderFileState::Closed,
+                "native FB2 readback and the confirmed baseline survive a rejected paragraph gap");
         mode("features");
         const auto prepared=prepareReaderPosition(path,"epubcfi(/6/2!/4/2/4/1:8)");
         require(saveReaderPosition(path,position,prepared,readerProfile()).isEmpty(),"prepare a distinct exact native FB2 position");
@@ -279,6 +294,10 @@ int main(int argc,char **argv) {
     require(wait(c,[&] { c.syncFile(c.books().first().toMap()["fileId"].toInt()); }),"incoming CFI saved through firmware without opening");
     QString after;
     require(readerPosition(path,&after) && nativeCfi(after)=="epubcfi(/6/2!/4/62/1)","native SQLite readback matches server CFI");
+    QVariantMap paragraph;
+    require(epubPosition(path,nativeCfi(after),nullptr,nullptr,&paragraph) &&
+            paragraph["excerpt"].toString().startsWith("Книга 1, абзац 030."),
+            "native EPUB readback starts at the expected paragraph text");
     require(readerFileState(path)==ReaderFileState::Closed,"book stayed closed throughout sync");
     const auto afterRecents=readerRecents({path});
     require(afterRecents.available && afterRecents.files[path].openTime>=initialRecents.files[path].openTime && afterRecents.files[path].openTime>0,

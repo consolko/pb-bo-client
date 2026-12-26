@@ -3,6 +3,7 @@
 #include "book_file.h"
 #include "bookorbit_session.h"
 #include "device.h"
+#include "download_record.h"
 #include "download_registry.h"
 #include <utility>
 
@@ -210,7 +211,10 @@ void LibraryVerificationJob::saveResult() {
         return;
     }
     if (different) record["remoteFileChanged"] = true;
-    else record.remove("remoteFileChanged");
+    else {
+        record.remove("remoteFileChanged");
+        DownloadRecord::clearFileErrors(record);
+    }
     if (!registry.saveRecord(id, record)) {
         // Block sync for a known mismatch even when it could not be persisted.
         if (different) registry.storeRecord(id, record);
