@@ -229,17 +229,19 @@ bool readerPosition(const QString &path, QString *position, bool *completed) {
 
 #ifdef POCKETBOOK_DEVICE
 namespace {
-bool allBooksClosed() {
+UiMessage checkAllBooksClosed() {
+    const auto unknown = uiMessage("could_not_check_the_reader_state_positions_were_kept_unchanged_try_again");
     int tasks[128];
     const int count = GetTaskList(tasks, 128);
-    if (count < 0 || count >= 128) return false;
+    if (count < 0 || count >= 128) return unknown;
     for (int i = 0; i < count; ++i) {
         const auto *info = GetTaskInfo(tasks[i]);
-        if (!info) return false;
+        if (!info) return unknown;
         for (int j = 0; j < info->nsubtasks; ++j)
-            if (info->subtasks[j].book && *info->subtasks[j].book) return false;
+            if (info->subtasks[j].book && *info->subtasks[j].book)
+                return uiMessage("close_all_books_in_the_built_in_reader_and_retry_sync");
     }
-    return true;
+    return {};
 }
 }
 #endif
@@ -271,8 +273,11 @@ UiMessage saveReaderPosition(const QString &path, const QString &expectedPositio
         "_ZN10pocketbook2db9DbManager11SetPositionExRKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEil"));
     if (!instance || !initProfile || !setPosition)
         return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
-    if (readerFileState(path) != ReaderFileState::Closed || !allBooksClosed())
-        return uiMessage("close_all_books_in_the_built_in_reader_and_retry_sync");
+    const auto state = readerFileState(path);
+    if (state == ReaderFileState::Unknown)
+        return uiMessage("could_not_check_the_reader_state_positions_were_kept_unchanged_try_again");
+    if (state == ReaderFileState::Open) return uiMessage("close_all_books_in_the_built_in_reader_and_retry_sync");
+    if (const auto error = checkAllBooksClosed(); !error.isEmpty()) return error;
     const auto before = ReaderDatabase(readerDatabasePath).position(path, profile);
     if (!before || before->value != expectedPosition || readerProfile() != profile)
         return uiMessage("the_reader_position_or_profile_has_changed_retry_sync");
@@ -286,7 +291,7 @@ UiMessage saveReaderPosition(const QString &path, const QString &expectedPositio
             return uiMessage("the_reader_position_or_profile_has_changed_retry_sync");
         if (fileStamp(path) != prepared.file) return uiMessage("the_file_profile_or_account_changed_retry_the_operation");
         if (!librariesMatch()) return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
-        if (!allBooksClosed()) return uiMessage("close_all_books_in_the_built_in_reader_and_retry_sync");
+        if (const auto error = checkAllBooksClosed(); !error.isEmpty()) return error;
         const auto timestamp = readerTimestamp<long>(QDateTime::currentSecsSinceEpoch());
         if (!timestamp) return uiMessage("native_position_saving_is_unavailable_for_this_firmware");
         // The native setter owns the temporary percentage/100 counters. Only the exact position is confirmed.
@@ -297,7 +302,7 @@ UiMessage saveReaderPosition(const QString &path, const QString &expectedPositio
     }
     const auto after = ReaderDatabase(readerDatabasePath).position(path, profile);
     if (!after || after->bookId != before->bookId || after->value != prepared.native ||
-        readerProfile() != profile || !allBooksClosed())
+        readerProfile() != profile || !checkAllBooksClosed().isEmpty())
         return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
     return {};
 #else

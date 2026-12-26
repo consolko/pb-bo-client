@@ -84,7 +84,7 @@ ScrollView {
                     objectName: "downloadButton"
                     font.bold: true; font.pixelSize: 18 * appWindow.u
                     text: appWindow.primaryLabel(appWindow.detailData)
-                    visible: !appWindow.detailData.downloaded || !!appWindow.detailData.readable
+                    visible: appWindow.detailData.downloaded ? !!appWindow.detailData.readable : !appWindow.detailData.mergedEdition
                     enabled: !client.busy && (appWindow.detailData.downloaded || !!appWindow.detailData.supported)
                     onClicked: {
                         if (!appWindow.detailData.downloaded) { if (client.authenticated) client.downloadSelected(); else appWindow.editConnection() }
@@ -108,8 +108,8 @@ ScrollView {
                 onClicked: client.openFile(modelData.fileId, false)
             }
         }
-        Text { objectName: "fileCheckResult"; text: appWindow.detailData.remoteFileChanged ? qsTranslate("BookOrbit", "The server file differs. Progress sync is paused") : appWindow.detailData.syncResult || ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * appWindow.u }
-        Text { text: appWindow.detailData.hasConflict ? qsTranslate("BookOrbit", "The reader and BookOrbit have different positions. Choose which position to use.") : appWindow.detailData.pendingProgress ? qsTranslate("BookOrbit", "The incoming position has not been applied yet. Close all books in the built-in reader and sync again.") : ""; visible: !appWindow.detailData.remoteFileChanged && text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * appWindow.u }
+        Text { objectName: "fileCheckResult"; text: appWindow.detailData.syncResult || ""; visible: text.length > 0 && !appWindow.showingMergeNotice; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * appWindow.u }
+        Text { text: qsTranslate("BookOrbit", "The reader and BookOrbit have different positions. Choose which position to use."); visible: !appWindow.detailData.remoteFileChanged && !!appWindow.detailData.hasConflict; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 16 * appWindow.u }
         ReaderButton {
             unit: appWindow.u
             objectName: "openPdfBackup"
@@ -123,7 +123,7 @@ ScrollView {
             id: replacePdfBackup
             objectName: "replacePdfBackup"
             text: qsTranslate("BookOrbit", "Replace backup with current PDF")
-            visible: !!appWindow.detailData.hasPdfBackup && !!appWindow.detailData.downloaded && !!appWindow.detailData.remoteFileChanged
+            visible: !!appWindow.detailData.hasPdfBackup && !!appWindow.detailData.downloaded && !!appWindow.detailData.remoteFileChanged && !appWindow.detailData.mergedEdition
             enabled: !client.busy && client.authenticated && !!appWindow.detailData.supported
             font.pixelSize: 16 * appWindow.u
             implicitHeight: 44 * appWindow.u
@@ -141,10 +141,38 @@ ScrollView {
             wrapMode: Text.Wrap
             font.pixelSize: 14 * appWindow.u
         }
-        ReaderButton { unit: appWindow.u; objectName: "redownloadButton"; text: qsTranslate("BookOrbit", "Download again"); visible: !!appWindow.detailData.remoteFileChanged; Layout.fillWidth: true; enabled: !client.busy && client.authenticated && !!appWindow.detailData.supported; onClicked: client.downloadSelected(replacePdfBackup.visible && replacePdfBackup.checked) }
-        ReaderButton { unit: appWindow.u; objectName: "readReaderPosition"; text: qsTranslate("BookOrbit", "Read from reader position"); visible: !!appWindow.detailData.hasConflict && !!appWindow.detailData.readable && !!appWindow.detailData.downloaded; Layout.fillWidth: true; enabled: !client.busy; onClicked: client.openSelected(false) }
+        ReaderButton { unit: appWindow.u; objectName: "redownloadButton"; text: qsTranslate("BookOrbit", "Download again"); visible: !!appWindow.detailData.remoteFileChanged && !appWindow.detailData.mergedEdition; Layout.fillWidth: true; enabled: !client.busy && client.authenticated && !!appWindow.detailData.supported; onClicked: client.downloadSelected(replacePdfBackup.visible && replacePdfBackup.checked) }
+        ReaderButton {
+            unit: appWindow.u
+            objectName: "downloadMergedEdition"
+            text: qsTranslate("BookOrbit", "Download as a separate edition")
+            visible: !!appWindow.detailData.mergedEdition
+            Layout.fillWidth: true
+            enabled: !client.busy && client.authenticated
+            onClicked: client.downloadMergedEdition()
+        }
+        Text {
+            visible: !!appWindow.detailData.mergedEdition
+            text: qsTranslate("BookOrbit", "The previous reading position and any existing local file will be kept separately.")
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            font.pixelSize: 14 * appWindow.u
+        }
+        Repeater {
+            model: appWindow.detailData.archivedEditions || []
+            delegate: ReaderButton {
+                required property var modelData
+                unit: appWindow.u
+                objectName: "readArchivedEdition-" + modelData.bookId
+                text: qsTranslate("BookOrbit", "Open previous edition") + " · " + modelData.format + " #" + modelData.bookId
+                Layout.fillWidth: true
+                enabled: !client.busy
+                onClicked: client.openArchivedEdition(modelData.index)
+            }
+        }
+        ReaderButton { unit: appWindow.u; objectName: "readReaderPosition"; text: qsTranslate("BookOrbit", "Read from reader position"); visible: !appWindow.detailData.remoteFileChanged && !!appWindow.detailData.hasConflict && !!appWindow.detailData.readable && !!appWindow.detailData.downloaded; Layout.fillWidth: true; enabled: !client.busy; onClicked: client.openSelected(false) }
         ReaderButton { unit: appWindow.u; objectName: "reconcilePositions"; text: qsTranslate("BookOrbit", "Sync reading position"); visible: !!appWindow.detailData.canSync; Layout.fillWidth: true; enabled: !client.busy && client.authenticated; onClicked: client.syncSelected() }
-        Text { text: appWindow.detailData.notice || ""; visible: text.length > 0; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * appWindow.u; color: "#444444" }
+        Text { text: appWindow.detailData.notice || ""; visible: text.length > 0 && !appWindow.showingMergeNotice; Layout.fillWidth: true; wrapMode: Text.Wrap; font.pixelSize: 14 * appWindow.u; color: "#444444" }
         Text {
             id: description
             objectName: "detailDescription"

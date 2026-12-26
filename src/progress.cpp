@@ -126,6 +126,8 @@ bool resolve(QDomElement root, const QString &path, CfiTarget &result) {
             // CFI addresses a logical text chunk between elements. Comments and
             // processing instructions do not split it; text and CDATA are joined.
             const int wanted=index/2;
+            const int offset=m.captured(3).isEmpty()?0:m.captured(3).toInt(&ok);
+            if (!ok) return false;
             int n=0;
             qint64 length=0;
             QDomNode found;
@@ -137,13 +139,16 @@ bool resolve(QDomElement root, const QString &path, CfiTarget &result) {
                 } else if (child.isText() || child.isCDATASection()) {
                     if (n==wanted) {
                         if (found.isNull()) found=child;
-                        length+=child.nodeValue().size();
+                        const auto text=child.nodeValue();
+                        // Never start a reader position or excerpt inside a UTF-16 pair.
+                        const auto at=offset-length;
+                        if (at>0 && at<text.size() && text.at(at).isLowSurrogate()) return false;
+                        length+=text.size();
                     } else before+=child.nodeValue().size();
                 }
             }
             if (n!=wanted) return false;
-            const int offset=m.captured(3).isEmpty()?0:m.captured(3).toInt(&ok);
-            if ((!m.captured(3).isEmpty() && !ok) || offset>length) return false;
+            if (offset>length) return false;
             // Keep the parent for context without turning a gap into an element step.
             textStep=index;
             if (!found.isNull()) target=found;

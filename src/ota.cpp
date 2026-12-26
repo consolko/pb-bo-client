@@ -132,13 +132,20 @@ static bool elf(const QString &path) {
     return b.size()==52 && b.startsWith(QByteArray("\177ELF",4)) && b[4]==1 && b[5]==1 &&
         u16(b,18)==40 && (u32(b,36)&0x400)==0; // Reject hard-float ELF ABI.
 }
+bool validCandidate(const QString &path, const QJsonObject &manifest) {
+    const QFileInfo file(path);
+    const auto stamp=fileStamp(path);
+    return safeDirectory(file.absolutePath()) && file.isFile() && !file.isSymLink() && stamp.valid &&
+        stamp.bytes==manifest["bytes"].toInteger() && elf(path) &&
+        hashFile(path)==manifest["sha256"].toString() && fileStamp(path)==stamp;
+}
 bool stageArchive(const QString &archive,const QString &destination,const QString &expected,QJsonObject *manifest,QString *error) {
     Zip zip(archive); QJsonObject m;
     if(!verifyManifest(zip.read("release.json",65536),zip.read("release.sig",64),&m,error)) return false;
     if(m["version"].toString()!=expected) return fail(error,"Release and package do not match");
     if(!safeDirectory(QFileInfo(destination).absolutePath()) || QFileInfo(destination).isSymLink()) return fail(error,"Unsafe update path");
     if(!zip.extract("bookorbit.app",destination,m["bytes"].toInteger(),error)) return false;
-    if(hashFile(destination)!=m["sha256"].toString() || !elf(destination)) {
+    if(!validCandidate(destination,m)) {
         QFile::remove(destination); return fail(error,"Downloaded executable does not match");
     }
     if(fileTaskCancelled()) { QFile::remove(destination); return fail(error,"Cancelled"); }

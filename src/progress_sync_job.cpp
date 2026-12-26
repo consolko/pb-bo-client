@@ -19,6 +19,7 @@ QString statusKey(Outcome outcome) {
     case Outcome::FileChanged: case Outcome::RemoteFileChanged: return "file";
     case Outcome::ReaderOpen: return "reader";
     case Outcome::ReaderUnknown: return "reader_unknown";
+    case Outcome::Firmware: return "firmware";
     case Outcome::NoPosition: return "position";
     case Outcome::Pending: return "pending";
     case Outcome::Uncertain: return "uncertain";
@@ -32,6 +33,33 @@ QString statusKey(Outcome outcome) {
 bool validPercentage(const QJsonValue &value) {
     return value.isDouble() && value.toDouble() >= 0 && value.toDouble() <= 100;
 }
+
+Outcome nativeFailure(const UiMessage &error) {
+    if (error.code == "native_position_saving_is_unavailable_for_this_firmware") return Outcome::Firmware;
+    if (error.code == "the_position_does_not_match_this_book" ||
+        error.code == "the_position_was_recognized_but_the_book_percentage_could_not_be_b70578") return Outcome::NoPosition;
+    if (error.code == "close_all_books_in_the_built_in_reader_and_retry_sync") return Outcome::ReaderOpen;
+    if (error.code == "the_reader_position_or_profile_has_changed_retry_sync" ||
+        error.code == "could_not_check_the_reader_state_positions_were_kept_unchanged_try_again") return Outcome::ReaderUnknown;
+    if (error.code == "the_file_profile_or_account_changed_retry_the_operation") return Outcome::FileChanged;
+    return Outcome::Pending;
+}
+
+QJsonObject registrationFile(const QJsonObject &record, const FileStamp &stamp) {
+    // Keep the native file identity lossless across a JSON round trip.
+    return {{"bookId", record["bookId"]}, {"fileId", record["fileId"]}, {"sha256", record["sha256"]},
+            {"format", record["format"].toString("epub")}, {"filename", record["filename"]},
+            {"device", QString::number(stamp.device)}, {"inode", QString::number(stamp.inode)},
+            {"modified", QString::number(stamp.modified)}, {"changed", QString::number(stamp.changed)}};
+}
+}
+
+QString ProgressSyncJob::pendingState(const UiMessage &message) {
+    // Older clients saved all setter failures as pending. The specific code
+    // is still present, sometimes wrapped in a successful download notice.
+    const auto cause = message.code == "book_downloaded_progress_result" && !message.params.isEmpty()
+        ? UiMessage::fromJson(message.params.first()) : message;
+    return statusKey(nativeFailure(cause));
 }
 
 bool ProgressSyncJob::Result::success() const {
@@ -100,9 +128,14 @@ bool ProgressSyncJob::acceptContext() {
     if (snapshotReady) {
         QString actual;
         bool completed = false;
-        if (readerFileState(path) != ReaderFileState::Closed || !readerPosition(path, &actual, &completed) ||
+        const auto reader = readerFileState(path);
+        if (reader == ReaderFileState::Open) {
+            finish(uiMessage("close_the_book_in_the_built_in_reader_and_retry_sync_the_home_bu_e4edc4"), Outcome::ReaderOpen);
+            return false;
+        }
+        if (reader == ReaderFileState::Unknown || !readerPosition(path, &actual, &completed) ||
             actual != position || completed != read) {
-            finish(uiMessage("the_reader_state_has_changed_retry_sync"));
+            finish(uiMessage("the_reader_state_has_changed_retry_sync"), Outcome::ReaderUnknown);
             return false;
         }
     }
@@ -156,7 +189,10 @@ void ProgressSyncJob::start(Request request) {
         if (!self || !self->acceptContext()) return;
         if (!error.isEmpty()) self->finish(error);
         else if (self->input.origin == Origin::FirstDownload) self->waitForRegistration(20);
-        else self->checkLocal();
+        else if (self->registry.progressState(self->id, self->result.profile).contains("registration")) {
+            self->resumingRegistration = true;
+            self->waitForRegistration(0);
+        } else self->checkLocal();
     });
 }
 
@@ -167,6 +203,12 @@ void ProgressSyncJob::waitForRegistration(int attempts) {
         return;
     }
     if (!attempts) {
+        if (!resumingRegistration) {
+            auto state = registry.progressState(id, result.profile);
+            // Until the library indexes the file there is no position to read.
+            state["registration"] = QJsonObject{{"file", registrationFile(record, stamp)}, {"position", QJsonValue::Null}};
+            if (!persist(state)) return;
+        }
         finish(uiMessage("book_registration_pending_sync_later"), Outcome::ReaderUnknown);
         return;
     }
@@ -193,7 +235,20 @@ void ProgressSyncJob::checkLocal() {
         return;
     }
     snapshotReady = true;
-    const bool placeholder = input.origin == Origin::FirstDownload && position == "pbr:/page?page=0";
+    const bool placeholder = (input.origin == Origin::FirstDownload || resumingRegistration) && position == "pbr:/page?page=0";
+    if (resumingRegistration) {
+        auto state = registry.progressState(id, result.profile);
+        auto registration = state.value("registration").toObject();
+        const auto snapshot = registration.value("position");
+        registrationNeedsReview = read || (!position.isEmpty() && !placeholder) ||
+            registration.value("file").toObject() != registrationFile(record, stamp) ||
+            (!snapshot.isNull() && snapshot != position);
+        if (!registrationNeedsReview && snapshot.isNull()) {
+            registration["position"] = position;
+            state["registration"] = registration;
+            if (!persist(state)) return;
+        }
+    }
     activeTask = files.submit(this, [path = path, position = position, placeholder,
                                      isFb2 = record.value("format") == "fb2"](const FileCancellation &cancel) {
         LocalCheck check;
@@ -231,7 +286,8 @@ void ProgressSyncJob::localChecked(const LocalCheck &check) {
     // The old id can now refer to a merged book. Establish membership before
     // applying a server position or making an outgoing intent durable.
     fetchBook([this, comparePositions](const QJsonObject &book) {
-        const auto edition = Edition::fromJson(uniqueBookFile(book, FileId{id.toInt()}));
+        const auto selected = uniqueBookFile(book, FileId{id.toInt()});
+        const auto edition = Edition::fromJson(selected);
         const auto status = book["readStatus"];
         if (!edition.contentRole() || !edition.canSync(record.value("format").toString("epub"))) {
             finish(uiMessage("the_selected_file_is_no_longer_on_the_server_refresh_the_book_details"),
@@ -249,6 +305,23 @@ void ProgressSyncJob::localChecked(const LocalCheck &check) {
             finish(uiMessage("the_server_file_differs_progress_sync_is_paused"), Outcome::RemoteFileChanged);
             return;
         }
+        const auto stored = record.value("book").toObject();
+        if (!positiveId(stored.value("id")) || stored.value("selectedFile").toObject().value("id") != record.value("fileId")) {
+            // Restore missing v1 metadata only after the server confirmed a
+            // unique matching content file. Keep any existing local fields.
+            auto metadata = DownloadRecord::serverBook(book);
+            metadata["selectedFile"] = selected;
+            auto updated = registry.record(id);
+            updated["book"] = DownloadRecord::mergeBook(DownloadRecord::update(stored, {{"id", bookId}}), metadata);
+            if (!registry.saveRecord(id, updated)) {
+                finish(uiMessage("details_received_but_not_saved_for_offline_use"));
+                return;
+            }
+            if (registry.record(id) != updated) { stale(); return; }
+            record = updated;
+            revision = registry.revision(id);
+            if (!acceptContext()) return;
+        }
         if (!read || status.toObject()["status"] != "read") {
             comparePositions();
             return;
@@ -257,7 +330,7 @@ void ProgressSyncJob::localChecked(const LocalCheck &check) {
         // never infer a coordinate or advance the confirmed baseline.
         const auto previous = registry.progressState(id, result.profile);
         const auto state = DownloadRecord::update(DownloadRecord::withoutIntent(previous), {},
-            {"conflictLocal", "conflictRemote"});
+            {"conflictLocal", "conflictRemote", "registration"});
         if (state != previous && !persist(state)) return;
         publishBook(status, QJsonValue::Undefined, Outcome::BothRead, uiMessage("book_is_marked_as_read_on_both"));
     });
@@ -441,7 +514,13 @@ void ProgressSyncJob::decide(const RemoteCheck &analysis) {
     cfi = analysis.point;
     const bool other = hasOtherCoordinates(remote), page = hasPageNumber(remote);
     const bool empty = cfi.isEmpty() && remote["percentage"].toDouble() == 0 && !page && !other;
-    if (input.origin == Origin::FirstDownload && empty) {
+    if ((input.origin == Origin::FirstDownload || resumingRegistration) && empty) {
+        if (resumingRegistration) {
+            auto progress = registry.progressState(id, result.profile);
+            progress.remove("registration");
+            if (persist(progress)) finish(uiMessage("progress_unchanged"), Outcome::Unchanged);
+            return;
+        }
         finish(uiMessage("book_downloaded_and_available_offline"), Outcome::NoRemoteProgress);
         return;
     }
@@ -465,7 +544,7 @@ void ProgressSyncJob::decide(const RemoteCheck &analysis) {
                         shown->local != local || shown->remote != remote;
         if (changedChoice) action = SyncDecision::Conflict;
         else action = input.choice == PositionChoice::Reader ? SyncDecision::Upload : SyncDecision::ApplyRemote;
-    } else action = recoverSync(action, state, local, remote);
+    } else action = registrationNeedsReview ? SyncDecision::Conflict : recoverSync(action, state, local, remote);
     if (superseded && action == SyncDecision::Upload) action = SyncDecision::Conflict;
     if (action == SyncDecision::Unchanged) {
         if (persist(state)) updateBook(Outcome::Unchanged, uiMessage("progress_unchanged"));
@@ -496,20 +575,28 @@ struct ProgressSyncJob::PreparedSync {
     PreparedReaderPosition reader;
     QVariantList choices;
     double percentage = 0;
-    bool estimate = false;
+    bool estimate = false, review = false;
 };
 
 void ProgressSyncJob::prepare(SyncDecision action, const PositionInfo &remoteInfo) {
 #ifdef BOOKORBIT_TEST_HTTP
     if (preparing) preparing(action);
 #endif
+    const bool checkOpening = resumingRegistration && action == SyncDecision::ApplyRemote && input.choice == PositionChoice::Automatic;
+    auto history = checkOpening ? readerRecentsTask({path}, result.profile) : nullptr;
     activeTask = files.submit(this, [action, path = path, localInfo = localInfo, remoteInfo, cfi = cfi,
+                                     history = std::move(history), profile = result.profile,
                                      stamp = stamp, fb = fb](const FileCancellation &cancel) {
         PreparedSync prepared;
         if (fileCancelled(cancel) || fileStamp(path) != stamp) return prepared;
+        if (history) {
+            const auto snapshot = history(cancel);
+            const auto entry = snapshot.files.value(path);
+            prepared.review = !snapshot.available || snapshot.profile != profile || entry.bookId <= 0 || entry.openTime != 0;
+        }
         if (action == SyncDecision::Upload) {
             prepared.estimate = positionEstimate(path, localInfo, &prepared.percentage);
-        } else if (action == SyncDecision::ApplyRemote) {
+        } else if (action == SyncDecision::ApplyRemote && !prepared.review) {
             prepared.reader = prepareReaderPosition(path, cfi, cancel, fb);
         } else {
             for (const bool useLocal : {true, false}) {
@@ -525,7 +612,7 @@ void ProgressSyncJob::prepare(SyncDecision action, const PositionInfo &remoteInf
         }
         return prepared;
     }, [this, action](const PreparedSync &prepared, bool cancelled) {
-        if (!cancelled && acceptContext()) perform(action, prepared);
+        if (!cancelled && acceptContext()) perform(prepared.review ? SyncDecision::Conflict : action, prepared);
     });
 }
 
@@ -611,7 +698,7 @@ void ProgressSyncJob::saveIntent(const DownloadRecord::ProgressIntent &action, s
 void ProgressSyncJob::applyRemote(const PreparedReaderPosition &prepared) {
     const auto error = saveReaderPosition(path, position, prepared, result.profile);
     if (!error.isEmpty()) {
-        finish(error, Outcome::Pending);
+        finish(error, nativeFailure(error));
         return;
     }
     // The native setter has replaced the snapshot we verified before the call.

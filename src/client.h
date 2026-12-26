@@ -59,6 +59,7 @@ class Client : public QObject {
     Q_PROPERTY(QVariantMap syncBatch READ syncBatch NOTIFY syncBatchChanged)
     Q_PROPERTY(QString localQuery READ localQuery NOTIFY libraryChanged)
     Q_PROPERTY(QString catalogQuery READ catalogQuery NOTIFY catalogChanged)
+    Q_PROPERTY(int searchLimit READ searchLimit NOTIFY catalogChanged)
     Q_PROPERTY(QString status READ status NOTIFY feedbackChanged)
     Q_PROPERTY(bool busy READ busy NOTIFY operationChanged)
     Q_PROPERTY(bool libraryLoading READ libraryLoading NOTIFY libraryLoadingChanged)
@@ -110,8 +111,10 @@ public:
     Q_INVOKABLE void closeDetail();
     Q_INVOKABLE void selectFile(int fileId);
     Q_INVOKABLE void downloadSelected(bool replacePdfBackup = false);
+    Q_INVOKABLE void downloadMergedEdition();
     Q_INVOKABLE void openSelected(bool applyIncoming = true);
     Q_INVOKABLE void openPdfBackup();
+    Q_INVOKABLE void openArchivedEdition(int index);
     Q_INVOKABLE void syncSelected();
     bool progressConflict() const { return !batch.syncing() && !conflictId.isEmpty(); }
     QString conflictDescription() const { return conflictMessage; }
@@ -140,6 +143,9 @@ public:
     QString localQuery() const { return libraryQuery; }
     QString localSort() const { return librarySort; }
     QString catalogQuery() const { return catalog.query(); }
+    int searchLimit() const {
+        return offlineOnly() || collectionId() ? Catalog::extendedQueryLimit : Catalog::catalogQueryLimit;
+    }
     Q_INVOKABLE void searchDownloaded(const QString &query);
     void setLocalSort(const QString &sort);
     Q_INVOKABLE void refreshRecents();
@@ -314,11 +320,11 @@ private:
     QJsonArray visibleItems(bool applyQuery=true) const;
     QString localFile(const QJsonObject &book, LocalFiles *files=nullptr) const;
     void downloadBook(const QJsonObject &book, bool renew = true, bool refetch = false,
-                      DownloadJob::PdfBackup backup = DownloadJob::PdfBackup::Preserve);
+                      DownloadJob::Mode mode = DownloadJob::Mode::Normal);
     void finishDownload(DownloadJob::Result result, quint64 dialogGeneration);
-    enum class OpenCopy { Active, PdfBackup };
+    enum class OpenCopy { Active, PdfBackup, Archived };
     QString pdfBackupPath(const QJsonObject &book) const;
-    void openBook(const QJsonObject &book, bool applyIncoming, OpenCopy copy = OpenCopy::Active);
+    void openBook(const QJsonObject &book, bool applyIncoming, OpenCopy copy = OpenCopy::Active, int index = -1);
     QJsonObject selectBookFile(QJsonObject book, LocalFiles *files=nullptr) const;
     QVariantMap bookSummary(const QJsonObject &book, LocalFiles *files=nullptr) const;
     QVariantMap fileSummary(const QJsonObject &book, LocalFiles *files=nullptr) const;

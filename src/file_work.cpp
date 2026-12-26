@@ -27,8 +27,9 @@ QByteArray digestFile(const QString &path,const FileCancellation &cancel) {
     return hash.result().toHex();
 }
 // shortcut: vfat keeps mtime to 2 s, so a same-size rewrite within 2 s of a check is not seen; explicit library verification always rereads.
-QByteArray cachedDigest(const QString &path,const FileCancellation &cancel) {
+QByteArray cachedDigest(const QString &path,const FileCancellation &cancel,bool refresh) {
     thread_local QHash<QString,std::pair<FileStamp,QByteArray>> cache;
+    if (refresh) cache.remove(path);
     const auto stamp=fileStamp(path);
     if (!stamp.valid) return {};
     if (const auto it=cache.constFind(path); it!=cache.constEnd() && it->first==stamp) return it->second;

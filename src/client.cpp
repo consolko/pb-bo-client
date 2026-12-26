@@ -40,6 +40,33 @@ bool sameStorage(const QString &first, const QString &second) {
            a.device() == b.device() && a.rootPath() == b.rootPath();
 }
 
+struct FileSyncStatus {
+    QString state, reason;
+    bool canSync;
+};
+
+FileSyncStatus fileSyncStatus(const QJsonObject &record, const QJsonObject &progress, const QString &profile,
+                              const Edition &edition, bool available) {
+    const auto saved = DownloadRecord::profileState(record, DownloadRecord::Section::Status, profile);
+    auto state = saved["state"].toString("unknown");
+    const auto message = UiMessage::fromJson(saved.contains("message") ? saved["message"] : saved["text"]);
+    auto reason = message.text();
+    if (state == "pending") state = ProgressSyncJob::pendingState(message);
+    if (record.value("remoteFileChanged").toBool())
+        return {"file", uiMessage("the_server_file_differs_progress_sync_is_paused").text(), false};
+    if (!available && !record.isEmpty())
+        return {"file", QCoreApplication::translate("BookOrbit", "The local book file is missing or damaged. Download it again."), false};
+    const bool pending = progress["pending"].isObject();
+    if (progress["conflictRemote"].isObject() && !pending) state = "conflict";
+    else if (progress["outgoing"].isObject()) state = "uncertain";
+    else if (pending && (state == "synced" || state == "unknown")) {
+        state = "pending";
+        reason = uiMessage("the_incoming_position_has_not_been_applied_yet_sync_the_position_8547d4").text();
+    }
+    return {state, reason, available && state != "file" && state != "firmware" &&
+                           edition.canSync(record.value("format").toString("epub"))};
+}
+
 }
 Client::Client(QUrl server, QString root, QObject *parent, bool restoreAccount)
     : Client(nullptr, std::move(server), std::move(root), parent, restoreAccount) {}
@@ -372,10 +399,14 @@ QVariantMap Client::fileSummary(const QJsonObject &book, LocalFiles *files) cons
     const auto record = registry.record(id), progress = registry.progressState(id, profile);
     const bool downloaded = !localFile(book, files).isEmpty();
     const QString localFormat = downloaded ? record.value("format").toString("epub") : QString{};
+    const auto sync = fileSyncStatus(record, progress, profile, edition, downloaded);
+    const auto recent = UiMessage::fromJson(syncResults[id].toObject().value(profile)).text();
+    const auto reason = recent.isEmpty() || record["remoteFileChanged"].toBool() || progress["pending"].isObject()
+        ? sync.reason : recent;
     return {{"fileId", edition.id.value}, {"format", edition.format.toUpper()},
         {"downloaded", downloaded}, {"readable", edition.readable(localFormat)}, {"supportsPosition", edition.supportsPosition()},
-        {"canSync", edition.canSync(localFormat)},
-        {"syncResult", UiMessage::fromJson(syncResults[id].toObject().value(profile)).text()}, {"pendingProgress", progress["pending"].isObject()},
+        {"canSync", sync.canSync}, {"syncState", sync.state},
+        {"syncResult", reason}, {"pendingProgress", progress["pending"].isObject()},
         {"remoteFileChanged", record["remoteFileChanged"].toBool()}, {"hasConflict", progress["conflictRemote"].isObject()},
         {"supported", edition.canDownload()}, {"downloadReason", downloadMessage(edition.downloadReason).text()},
         {"needsRepair", !record.isEmpty() && !downloaded}};
@@ -416,6 +447,7 @@ void Client::beginFeedback(const QString &context,int bookId,int fileId) {
 
 QVariantMap Client::feedback() const {
     return {{"text",feedbackHidden ? QString{} : message.text()},{"context",feedbackContext},
+        {"queryTooLong", message.code == "catalog_query_too_long" || message.code == "search_query_too_long"},
         {"result",feedbackResult},{"bookId",feedbackBookId},{"fileId",feedbackFileId}};
 }
 
@@ -431,7 +463,17 @@ QVariantMap Client::syncBatch() const { return batch.status(); }
 void Client::stopSyncAfterCurrent() { batch.stopAfterCurrent(); }
 
 void Client::searchDownloaded(const QString &query) {
-    if (busy() || query.size()>500) return;
+    if (busy()) return;
+    if (query.size() > Catalog::extendedQueryLimit) {
+        retryCommand = {};
+        beginFeedback("catalog");
+        finish(uiMessage("search_query_too_long").arg(Catalog::extendedQueryLimit), false, "catalog");
+        return;
+    }
+    if (message.code == "search_query_too_long") {
+        setFeedback({}, true);
+        emit feedbackChanged();
+    }
     if (libraryQuery==query) return;
     libraryQuery=query; invalidateLibrary(false); publishDataChanges();
 }
@@ -474,13 +516,13 @@ void Client::runRecents() {
     recentsTask=files.submit(this,[ids,records=registry.records(),scope=registry.scope()](const FileCancellation &cancel) {
         struct Metadata { LocalFiles files; QStringList paths,affectedPaths; QHash<QString,int> owners; } result;
         for (const auto &id:ids) {
-            const auto record=records.value(id).toObject(),book=record["book"].toObject();
+            const auto record=records.value(id).toObject();
             if (fileCancelled(cancel)) return result;
             const auto path=RegistryStorage::availableRecord(scope,id,record);
             result.files[id.toInt()]=path;
             const auto known=RegistryStorage::recordPath(scope,id,record);
             if (!known.isEmpty()) { result.affectedPaths.append(known); result.owners[known]=libraryBookId(record); }
-            if (!path.isEmpty() && readableFormat(fileFormat(book["selectedFile"].toObject()))) result.paths << path;
+            if (!path.isEmpty() && readableFormat(fileFormat(recordedEdition(record)))) result.paths << path;
         }
         result.paths.removeDuplicates(); return result;
     },[this,generation,account,revision,profile,full,books](auto metadata,bool cancelled) {
@@ -540,10 +582,7 @@ void Client::openFile(int fileId,bool applyIncoming) {
     if (busy()) return;
     const auto record=registry.record(QString::number(fileId));
     if (record.isEmpty()) return;
-    auto book = record.value("book").toObject();
-    book["id"] = record.value("bookId");
-    book["selectedFile"] = recordedEdition(record);
-    openBook(book, applyIncoming);
+    openBook(recordedBook(record), applyIncoming);
 }
 
 QVariantMap Client::recentBook() const { return projection.recentBook(); }
@@ -561,20 +600,13 @@ void Client::setSyncFilter(const QString &value) {
 QVariantMap Client::syncFileStatus(const QString &id, const QString &profile,LocalFiles *files) const {
     const auto record=registry.record(id), progress=registry.progressState(id,profile);
     const auto saved=DownloadRecord::profileState(record,DownloadRecord::Section::Status,profile);
-    QString state=saved["state"].toString("unknown");
-    QString reason=UiMessage::fromJson(saved.contains("message") ? saved["message"] : saved["text"]).text();
-    const auto book=record["book"].toObject();
+    const auto book=recordedBook(record);
     const bool available=!localFile(book,files).isEmpty();
-    if (record["remoteFileChanged"].toBool()) {
-        state="file"; reason=QCoreApplication::translate("BookOrbit", "The server file differs. Download the new version before syncing positions.");
-    } else if (!available) {
-        state="file"; reason=QCoreApplication::translate("BookOrbit", "The local book file is missing or damaged. Download it again.");
-    } else if (progress["conflictRemote"].isObject()) state="conflict";
-    else if (progress["outgoing"].isObject()) state="uncertain";
-    else if (progress["pending"].isObject() && (state=="synced" || state=="unknown")) state="pending";
+    auto [state,reason,canSync]=fileSyncStatus(record,progress,profile,Edition::fromJson(book["selectedFile"].toObject()),available);
     const QMap<QString,QString> labels{
         {"synced",QCoreApplication::translate("BookOrbit", "Synced")},{"conflict",QCoreApplication::translate("BookOrbit", "Positions differ")},{"reader",QCoreApplication::translate("BookOrbit", "Close the reader")},
         {"reader_unknown",QCoreApplication::translate("BookOrbit", "Could not check the reader")},{"network",QCoreApplication::translate("BookOrbit", "Waiting for network")},
+        {"firmware",uiMessage("native_position_saving_is_unavailable_for_this_firmware").text()},
         {"pending",QCoreApplication::translate("BookOrbit", "Position not applied yet")},{"uncertain",QCoreApplication::translate("BookOrbit", "Result needs verification")},
         {"unknown",QCoreApplication::translate("BookOrbit", "Not checked yet")},{"auth",QCoreApplication::translate("BookOrbit", "Sign in to BookOrbit")},{"file",QCoreApplication::translate("BookOrbit", "Check the book file")},
         {"position",QCoreApplication::translate("BookOrbit", "Could not match the position")},{"error",QCoreApplication::translate("BookOrbit", "Could not sync")}};
@@ -584,7 +616,7 @@ QVariantMap Client::syncFileStatus(const QString &id, const QString &profile,Loc
     const auto at=QDateTime::fromString(saved["at"].toString(),Qt::ISODate).toLocalTime();
     return {{"fileId",id.toInt()},{"filename",book["selectedFile"].toObject()["filename"].toString(record["filename"].toString())},
         {"format",record["format"].toString("epub").toUpper()},{"sizeLabel",fileSizeLabel(record["bytes"])},
-        {"state",state},{"label",labels[state]},{"reason",reason},{"available",available},
+        {"state",state},{"label",labels[state]},{"reason",reason},{"available",available},{"canSync",canSync},
         {"checkedAt",at.isValid() ? at.toString("dd.MM.yyyy HH:mm") : QString{}}};
 }
 
@@ -596,7 +628,7 @@ void Client::syncFile(int fileId) {
 
 void Client::showSyncFile(int fileId) {
     if (busy() || !registry.records().contains(QString::number(fileId))) return;
-    catalog.showSyncFile(registry.record(QString::number(fileId))["book"].toObject());
+    catalog.showSyncFile(recordedBook(registry.record(QString::number(fileId))));
 }
 
 void Client::connectForSync() {
@@ -608,9 +640,10 @@ void Client::connectForSync() {
 void Client::prepareConflict(const QString &id,const QString &local,const QJsonObject &remote,const QString &profile,const QVariantList &prepared,const FileStamp &proof) {
     const bool different=conflictId!=id || conflictLocal!=local || conflictRemote!=remote || conflictProfile!=profile;
     conflictId=id; conflictLocal=local; conflictRemote=remote; conflictProfile=profile;
-    conflictMessage=registry.record(id)["book"].toObject()["title"].toString();
     const auto record=registry.record(id);
-    const QString path=localFile(record["book"].toObject());
+    const auto book=recordedBook(record);
+    conflictMessage=book["title"].toString();
+    const QString path=localFile(book);
     if (conflictTask) conflictTask->store(true);
     const auto generation=++conflictGeneration,account=registry.generation();
     conflictPreparing=true; positionChoices.clear();
@@ -678,6 +711,21 @@ QVariantMap Client::detail() const {
     result["hasPdfBackup"] = !pdfBackupPath(catalog.detailBook()).isEmpty();
     const auto summary = bookSummary(catalog.detailBook());
     for (auto it = summary.begin(); it != summary.end(); ++it) result[it.key()] = it.value();
+    const auto selectedId = QString::number(summary.value("fileId").toInt());
+    const auto activeRecord = registry.record(selectedId);
+    const auto target = activeRecord.value("mergedInto");
+    const auto bookId = catalog.detailBook().value("id");
+    result["mergedEdition"] = positiveId(target) && activeRecord.value("remoteFileChanged").toBool() &&
+        (activeRecord.value("bookId") == bookId || target == bookId);
+    QVariantList archived;
+    const auto editions = activeRecord.value("archivedEditions").toArray();
+    for (int i = 0; i < editions.size() && activeRecord.value("bookId") == bookId; ++i) {
+        const auto older = editions.at(i).toObject();
+        const auto format = older.value("format").toString("epub");
+        if (readableFormat(format) && !RegistryStorage::availableRecord(registry.scope(), selectedId, older).isEmpty())
+            archived.append(QVariantMap{{"index", i}, {"bookId", older.value("bookId").toInt()}, {"format", format.toUpper()}});
+    }
+    result["archivedEditions"] = archived;
     result["notice"] = catalog.detailMessage().text();
     QVariantList files;
     for (const auto value : catalog.detailBook()["files"].toArray()) {
@@ -752,7 +800,13 @@ void Client::downloadSelected(bool replacePdfBackup) {
     if (busy() || catalog.detailBook().isEmpty()) return;
     if (!authenticated()) { finish(uiMessage("sign_in_to_download"), false, "download"); return; }
     downloadBook(catalog.detailBook(), true, false, replacePdfBackup ?
-                 DownloadJob::PdfBackup::ReplaceWithCurrent : DownloadJob::PdfBackup::Preserve);
+                 DownloadJob::Mode::ReplacePdfBackup : DownloadJob::Mode::Normal);
+}
+
+void Client::downloadMergedEdition() {
+    if (busy() || catalog.detailBook().isEmpty()) return;
+    if (!authenticated()) { finish(uiMessage("sign_in_to_download"), false, "download"); return; }
+    downloadBook(catalog.detailBook(), true, true, DownloadJob::Mode::SeparateEdition);
 }
 
 void Client::openSelected(bool applyIncoming) {
@@ -771,6 +825,10 @@ QString Client::pdfBackupPath(const QJsonObject &book) const {
 
 void Client::openPdfBackup() {
     if (!busy() && !catalog.detailBook().isEmpty()) openBook(catalog.detailBook(), false, OpenCopy::PdfBackup);
+}
+
+void Client::openArchivedEdition(int index) {
+    if (!busy() && !catalog.detailBook().isEmpty()) openBook(catalog.detailBook(), false, OpenCopy::Archived, index);
 }
 
 void Client::syncSelected() {
@@ -1031,11 +1089,12 @@ void Client::download(int index) {
     downloadBook(visible[index].toObject());
 }
 
-void Client::downloadBook(const QJsonObject &book, bool renew, bool refetch, DownloadJob::PdfBackup backup) {
+void Client::downloadBook(const QJsonObject &book, bool renew, bool refetch, DownloadJob::Mode mode) {
     if (busy() || downloadJob) return;
     startFileOperation();
     beginFeedback("book",book["id"].toInt(),book["selectedFile"].toObject()["id"].toInt());
-    retryCommand = RetryDownload{book};
+    if (mode == DownloadJob::Mode::SeparateEdition) retryCommand = {};
+    else retryCommand = RetryDownload{book};
     downloadJob = std::make_unique<DownloadJob>(session,files,registry,this);
     downloadJob->current = [this,generation=fileGeneration] { return generation==fileGeneration; };
     downloadJob->changed = [this](DownloadJob::Phase phase, UiMessage text) {
@@ -1052,7 +1111,7 @@ void Client::downloadBook(const QJsonObject &book, bool renew, bool refetch, Dow
         downloadJob.release()->deleteLater();
         finishDownload(std::move(result), dialogGeneration);
     };
-    downloadJob->start(book,downloadDirectory(),renew,refetch,backup);
+    downloadJob->start(book,downloadDirectory(),renew,refetch,mode);
 }
 
 void Client::finishDownload(DownloadJob::Result result, quint64 dialogGeneration) {
@@ -1087,22 +1146,29 @@ void Client::open(int index, bool applyIncoming) {
     openBook(visible[index].toObject(), applyIncoming);
 }
 
-void Client::openBook(const QJsonObject &book, bool applyIncoming, OpenCopy copy) {
+void Client::openBook(const QJsonObject &book, bool applyIncoming, OpenCopy copy, int index) {
     beginFeedback("book",book["id"].toInt(),book["selectedFile"].toObject()["id"].toInt());
-    const bool backup = copy == OpenCopy::PdfBackup;
-    const auto path = backup ? pdfBackupPath(book) : localFile(book);
+    const QString id = QString::number(book["selectedFile"].toObject()["id"].toInt());
+    const auto active = registry.record(id);
+    const bool backup = copy != OpenCopy::Active;
+    const bool archived = copy == OpenCopy::Archived;
+    const auto editions = active.value("archivedEditions").toArray();
+    const auto saved = archived ? (index >= 0 && index < editions.size() ? editions.at(index).toObject() : QJsonObject{})
+                                : active.value("previousPdf").toObject();
+    const auto unavailable = archived ? uiMessage("old_edition_unavailable") : uiMessage("pdf_backup_unavailable");
+    const auto path = archived ? RegistryStorage::availableRecord(registry.scope(), id, saved) :
+                      backup ? pdfBackupPath(book) : localFile(book);
     if (path.isEmpty()) {
         if (backup) {
             detailPending = true;
-            finish(uiMessage("pdf_backup_unavailable"), false, "open");
+            finish(unavailable, false, "open");
             return;
         }
         const int id=book["selectedFile"].toObject()["id"].toInt();
         projection.forgetFile(id); invalidateBook(book["id"].toInt());
         detailPending=detailPending || detailVisible(); finish(uiMessage("download_the_book_first"), false, "open"); return;
     }
-    const QString id = QString::number(book["selectedFile"].toObject()["id"].toInt());
-    const QString localFormat = registry.record(id).value("format").toString("epub");
+    const QString localFormat = (backup ? saved : active).value("format").toString("epub");
     if (!readableFormat(localFormat)) {
         finish(uiMessage("file_downloaded_opening_this_format_from_the_app_is_not_supported_yet"), false, "open"); return;
     }
@@ -1113,16 +1179,19 @@ void Client::openBook(const QJsonObject &book, bool applyIncoming, OpenCopy copy
         const auto stamp=fileStamp(path);
         const auto digest=backup ? digestFile(path,cancel) : cachedDigest(path,cancel);
         return std::make_pair(digest,stamp);
-    },[this,book,applyIncoming,path,id,context,backup](const auto &result,bool cancelled) {
+    },[this,book,applyIncoming,path,id,context,backup,saved,unavailable](const auto &result,bool cancelled) {
         if (!acceptFileContext(context,result.second) || cancelled) return;
         if (backup) {
-            const auto saved = context.record.value("previousPdf").toObject();
-            if (registry.record(id).value("previousPdf") != saved || pdfBackupPath(book) != path ||
+            if (registry.revision(id) != context.revision || context.record.value("bookId") != book.value("id") ||
+                RegistryStorage::availableRecord(registry.scope(), id, saved) != path ||
                 result.first != saved.value("sha256").toString().toLatin1()) {
                 detailPending = true;
-                finish(uiMessage("pdf_backup_unavailable"), false, "open");
+                finish(unavailable, false, "open");
                 return;
             }
+        } else if (result.first.isEmpty()) {
+            finish(uiMessage("book_read_failed_retry"), false, "open");
+            return;
         } else if (result.first != context.record["sha256"].toString().toLatin1()) {
             auto record = registry.record(id);
             record["invalid"] = true;
@@ -1297,9 +1366,8 @@ QJsonObject Client::localBook(int bookId) const {
     for (const auto &id:registry.index().value(bookId)) {
         const auto record=registry.record(id);
         if (libraryBookId(record)!=bookId) continue;
-        auto book=record["book"].toObject();
-        if (book.isEmpty()) book={{"id",record["bookId"]},{"title",QCoreApplication::translate("BookOrbit", "Book · file ")+id}};
-        const auto file = recordedEdition(record);
+        const auto book=recordedBook(record);
+        const auto file = book["selectedFile"].toObject();
         if (merged.isEmpty() || book["detailed"].toBool()) merged=book;
         variants.append(file);
     }

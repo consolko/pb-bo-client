@@ -94,8 +94,7 @@ AttemptScan scanAttempts(const QString &root,const QString &destination,const Fi
                 QByteArray::fromBase64(attempt.marker["signature"].toString().toLatin1()),&attempt.manifest,&error);
         const QFileInfo staged(attempt.directory+"/bookorbit.next");
         attempt.staged=staged.exists(); attempt.bytes=attempt.staged ? staged.size() : 0;
-        attempt.verified=attempt.metadata && staged.isFile() && !staged.isSymLink() &&
-            staged.size()==attempt.manifest["bytes"].toInteger() && Ota::hashFile(staged.absoluteFilePath())==attempt.manifest["sha256"].toString();
+        attempt.verified=attempt.metadata && Ota::validCandidate(staged.absoluteFilePath(),attempt.manifest);
         const bool matches=attempt.metadata && !targetHash.isEmpty() && targetHash==attempt.manifest["sha256"].toString() &&
             targetStamp.bytes==attempt.manifest["bytes"].toInteger();
         if (matches && (!targetVerified || Ota::newer(attempt.manifest["version"].toString(),installedVersion))) {
@@ -542,7 +541,9 @@ void UpdateManager::installPrepared(bool confirmOnly) {
         if (fileCancelled(cancel)) return Ota::InstallResult{initialState, "install.shutdown"};
         FileCancellationScope uninterruptible({});
         QString error;
-        auto intent=QJsonDocument::fromJson(Ota::read(directory+"/install.json",maxInstallIntent)).object();
+        const auto receipt=directory+"/install.json", staged=directory+"/bookorbit.next";
+        const bool existingReceipt=QFileInfo::exists(receipt);
+        auto intent=QJsonDocument::fromJson(Ota::read(receipt,maxInstallIntent)).object();
         intent["destination"]=destination;
         const auto signedManifest=Ota::read(directory+"/release.json",65536),signature=Ota::read(directory+"/release.sig",64);
         if(!signedManifest.isEmpty() && signature.size()==64) {
@@ -550,10 +551,18 @@ void UpdateManager::installPrepared(bool confirmOnly) {
             intent["signature"]=QString::fromLatin1(signature.toBase64());
         }
         // The last receipt must survive removal of either signed metadata file.
-        if(!Ota::saveJson(directory+"/install.json",intent,&error))
-            return Ota::InstallResult{initialState, error};
-        auto result=confirmOnly ? Ota::finishInstall(directory+"/bookorbit.next",destination,manifest) :
-                                 Ota::install(directory+"/bookorbit.next",destination,manifest);
+        Ota::InstallResult result{initialState,{}};
+        if (Ota::saveJson(receipt,intent,&error))
+            result=confirmOnly ? Ota::finishInstall(staged,destination,manifest) : Ota::install(staged,destination,manifest);
+        else result.detail=error;
+        if (result.state==Ota::InstallState::FailedBeforeReplace && !Ota::validCandidate(staged,manifest)) {
+            // Only retire a marker we just created for a known, uncommitted attempt.
+            // Older receipts and every post-replacement state belong to recovery.
+            if (!existingReceipt && Ota::safeDirectory(directory) &&
+                Ota::read(receipt,maxInstallIntent)==QJsonDocument(intent).toJson(QJsonDocument::Compact) &&
+                QFile::remove(receipt)) syncDirectory(directory);
+            result.state=Ota::InstallState::CandidateUnavailable;
+        }
         if(result.state==Ota::InstallState::Complete) {
             for(const auto *name:{"release.json","release.sig","install.json"}) {
                 const auto path=directory+"/"+name;
@@ -576,6 +585,16 @@ void UpdateManager::installPrepared(bool confirmOnly) {
 void UpdateManager::installationFinished(const Ota::InstallResult &result) {
     trace("install.result", {{"result", int(result.state)}, {"detail", result.detail}});
     switch (result.state) {
+    case Ota::InstallState::CandidateUnavailable:
+        attemptDir.clear();
+        prepared={};
+        candidateVersion.clear();
+        releaseNotes.clear();
+        fraction=0;
+        archiveSize=0;
+        phase="error";
+        notice=trUpdate("The prepared update is unavailable. Check for updates and download it again.");
+        break;
     case Ota::InstallState::FailedBeforeReplace:
         phase = "ready";
         notice = trUpdate("Installation stopped before replacement. The prepared update was kept; retry installation.");

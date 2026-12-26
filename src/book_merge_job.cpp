@@ -53,8 +53,8 @@ void BookMergeJob::start(int source, int target, int fileId) {
     if (!previous.isEmpty()) {
         path = RegistryStorage::availableRecord(scope, id, previous);
         localStamp = fileStamp(path);
-        if (path.isEmpty() || !localStamp.valid || !registryStamp.valid) {
-            finish(uiMessage("could_not_verify_the_local_file_is_missing_or_damaged_download_it_again"));
+        if (!registryStamp.valid) {
+            finish(uiMessage("invalid_downloaded_book_record"));
             return;
         }
     }
@@ -81,7 +81,7 @@ void BookMergeJob::checkBook(const QJsonObject &response) {
     const auto selected = uniqueBookFile(book, FileId{id.toInt()});
     const auto edition = Edition::fromJson(selected);
     if (!edition.canDownload() || (!previous.isEmpty() &&
-        (edition.format != previous.value("format").toString("epub") ||
+        (!localStamp.valid || edition.format != previous.value("format").toString("epub") ||
          !edition.matchesReceivedBytes(localStamp.bytes)))) {
         mismatch();
         return;

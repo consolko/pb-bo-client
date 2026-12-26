@@ -382,6 +382,174 @@ static void checkCatalogPersistence(const QUrl &endpoint, const QString &root, c
     }
 }
 
+static void checkDownloadRecovery(const QUrl &endpoint, const QString &root, const QString &fault) {
+    const QString body = "GET /api/v1/books/files/101/download";
+    const auto tempBytes = [](const QString &scope) {
+        qint64 bytes = 0;
+        for (const auto &part : QDir(scope).entryInfoList({"101-*.part*"}, QDir::Files | QDir::Hidden))
+            bytes += part.size();
+        for (const auto &journal : QDir(scope + "/transfers").entryInfoList({"101-*.json*"}, QDir::Files | QDir::Hidden))
+            bytes += journal.size();
+        return bytes;
+    };
+    const auto prepare = [&](Client &client) {
+        write(fault, "features");
+        require(wait(client, [&] { client.login(client.server(), "demo", "demo"); }) &&
+                wait(client, [&] { client.showDetail(1); }), "prepare an isolated EPUB");
+        client.selectFile(101);
+        require(wait(client, [&] { client.downloadSelected(); }) && waitForMaintenance(client),
+                "download a readable copy and settle its transfer");
+    };
+    {
+        Client client(endpoint, root + "/recovery", nullptr, false);
+        prepare(client);
+        auto &registry = ClientWorkerCheck::registry(client);
+        const auto scope = registry.scope(), recordPath = registry.recordPath("101");
+        const auto file = registry.recordFile("101", registry.record("101"));
+        const auto original = contents(file);
+        auto corrupt = original;
+        corrupt[corrupt.size() - 1] = char(corrupt.back() ^ 1);
+        const auto invalid = [&] { return readObject(recordPath).value("invalid").toBool(); };
+        WorkerGate gate(ClientWorkerCheck::executor(client), &client);
+        require(waitUntil([&] { return gate.entered->load(); }), "F04 pause before reading the local file");
+        require(!wait(client, [&] {
+                    client.openFile(101, false);
+                    require(QFile::rename(file, file + ".saved"), "F04 temporarily remove the file after selection");
+                    gate.open();
+                }) && !invalid() && client.status() == uiMessage("book_read_failed_retry").text() &&
+                QFile::rename(file + ".saved", file),
+                "F04 a transient read failure does not mark the book as damaged");
+        write(file, corrupt);
+        require(!wait(client, [&] { client.openFile(101, false); }) && invalid() &&
+                !client.detail()["downloaded"].toBool(), "F04 refuse changed local bytes and persist the block");
+        write(file, original);
+        write(fault, "slow");
+        const int before = requests(root, body);
+        QTimer poll;
+        bool swapped = false;
+        QObject::connect(&poll, &QTimer::timeout, &client, [&] {
+            if (readObject(root + "/requests.json").value(body).toInt() <= before) return;
+            poll.stop();
+            swapped = true;
+            write(file, corrupt);
+        });
+        poll.start(5);
+        require(!wait(client, [&] { client.verifyLibrary(); }) && swapped && invalid(),
+                "F04 a replacement during the server comparison cannot unlock the file");
+        write(file, original);
+        write(fault, "features");
+        require(wait(client, [&] { client.verifyLibrary(); }) && !invalid() &&
+                client.detail()["downloaded"].toBool() && client.localFile(0) == file,
+                "F04 a complete match restores the same file in the list and details");
+        const int verified = requests(root, body);
+        require(wait(client, [&] { client.openFile(101, false); }) && openedReaderPath == file &&
+                requests(root, body) == verified, "F04 the restored book opens without another download");
+
+        const auto intact = contents(recordPath);
+        const auto foreign = scope + "/unrelated.part";
+        write(foreign, "other file");
+        write(fault, "audit_zip_file");
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            require(!wait(client, [&] { client.downloadSelected(); }) &&
+                    client.status() == uiMessage("the_saved_book_is_damaged_the_previous_book_is_still_available").text() &&
+                    QDir(scope).entryList({"*.part"}, QDir::Files) == QStringList{"unrelated.part"} &&
+                    QDir(scope + "/transfers").entryList({"*.json"}, QDir::Files).isEmpty(),
+                    "F05 each rejected file removes its own staging file and journal before returning");
+        }
+        require(requests(root, body) == verified + 20 && tempBytes(scope) == 0 && contents(foreign) == "other file" &&
+                contents(file) == original && contents(recordPath) == intact,
+                "F05 twenty rejections leave zero staging bytes and preserve all existing files");
+    }
+    {
+        Client reopened(endpoint, root + "/recovery");
+        require(waitForLibrary(reopened) && waitForMaintenance(reopened), "F05 reload the library after rejection");
+        const auto scope = ClientWorkerCheck::scope(reopened);
+        const auto oldFile = reopened.localFile(0);
+        require(!oldFile.isEmpty() && tempBytes(scope) == 0 && contents(scope + "/unrelated.part") == "other file",
+                "F05 zero staging bytes after restart and no deletion of unrelated files");
+        write(fault, "features");
+        require(wait(reopened, [&] { reopened.login(reopened.server(), "demo", "demo"); }),
+                "F05 reconnect for a valid replacement");
+        reopened.showDownloaded(true);
+        reopened.showDetail(1);
+        write(fault, "audit_new_file");
+        require(wait(reopened, [&] { reopened.downloadSelected(); }) && waitForMaintenance(reopened) &&
+                reopened.localFile(0) != oldFile && !QFile::exists(oldFile) && tempBytes(scope) == 0 &&
+                contents(scope + "/unrelated.part") == "other file",
+                "F05 a valid retry replaces the old file without leaving staging bytes");
+    }
+
+    for (bool missing : {false, true}) {
+        const auto data = root + (missing ? "/merged-missing" : "/merged-changed");
+        const auto mode = missing ? "book_merged" : "book_merged_changed";
+        QJsonObject blocked;
+        QString oldFile, newFile;
+        QByteArray original;
+        {
+            Client client(endpoint, data, nullptr, false);
+            prepare(client);
+            auto &registry = ClientWorkerCheck::registry(client);
+            const auto path = registry.recordPath("101");
+            auto record = registry.record("101");
+            oldFile = registry.recordFile("101", record);
+            original = contents(oldFile);
+            const QJsonObject point{{"cfi", "epubcfi(/6/2!/4/42/1)"}, {"percentage", 42}};
+            record["progress"] = QJsonObject{{"profile", fakeProfile}, {"outgoing", point},
+                {"conflictRemote", point}, {"conflictLocal", "epubcfi(/6/2!/4/62/1)"}, {"futureField", 17}};
+            record["unknown"] = true;
+            require(registry.saveRecord("101", record) && (!missing || QFile::remove(oldFile)),
+                    "F03 keep an unsent position and a conflict in the previous edition");
+            const auto local = fakePosition, applied = appliedCfi;
+            const QString incoming = "GET /api/v1/reading-progress?fileId=101", outgoing = "PUT /api/v1/reading-progress";
+            const auto reads = requests(root, incoming), writes = requests(root, outgoing);
+            write(fault, mode);
+            require(!wait(client, [&] { client.refreshDetail(); }) && client.detail()["mergedEdition"].toBool(),
+                    "F03 offer an explicit clean edition for changed or missing local bytes");
+            blocked = readObject(path);
+            require(blocked.value("progress") == record.value("progress") && blocked.value("bookId") == 1 &&
+                    blocked.value("mergedInto") == 77, "F03 the offer leaves ownership and the journal intact");
+            write(fault, "book_merged_missing");
+            require(!wait(client, [&] { client.downloadMergedEdition(); }) && readObject(path) == blocked,
+                    "F03 the target must still contain the requested file");
+            write(fault, "features");
+            require(!wait(client, [&] { client.downloadMergedEdition(); }) && readObject(path) == blocked,
+                    "F03 an expired merge is not permission to change ownership");
+            write(fault, mode);
+            require(QFile::rename(path, path + ".saved") && QDir().mkdir(path),
+                    "F03 prevent registry replacement after file promotion");
+            const auto journals = registry.scope() + "/transfers";
+            require(!wait(client, [&] { client.downloadMergedEdition(); }) &&
+                    !QDir(journals).entryList({"*.json"}, QDir::Files).isEmpty() &&
+                    QDir().rmdir(path) && QFile::rename(path + ".saved", path) &&
+                    readObject(path) == blocked && registry.record("101") == blocked &&
+                    (missing || contents(oldFile) == original),
+                    "F03/F05 failed publication keeps old ownership and the recovery journal");
+            require(wait(client, [&] { client.downloadMergedEdition(); }) && waitForMaintenance(client),
+                    "F03 retry the explicit edition after restoring storage");
+            const auto fresh = readObject(path);
+            newFile = registry.recordFile("101", fresh);
+            require(fresh.value("bookId") == 77 && !fresh.contains("progress") && !fresh.contains("mergedInto") &&
+                    fresh.value("archivedEditions").toArray() == QJsonArray{blocked} &&
+                    newFile != oldFile && !contents(newFile).isEmpty() &&
+                    (missing || (contents(oldFile) == original && contents(newFile) != original)) &&
+                    requests(root, incoming) == reads && requests(root, outgoing) == writes &&
+                    fakePosition == local && appliedCfi == applied,
+                    "F03 publish a distinct clean copy without transferring the old position");
+        }
+        Client reopened(endpoint, data);
+        require(waitForLibrary(reopened) && waitForMaintenance(reopened), "F03 reload the merged library");
+        reopened.showDownloaded(true);
+        reopened.showDetail(77);
+        require(reopened.detail()["archivedEditions"].toList().size() == (missing ? 0 : 1) &&
+                wait(reopened, [&] { reopened.openFile(101, false); }) && openedReaderPath == newFile &&
+                wait(reopened, [&] { reopened.openArchivedEdition(0); }) == !missing &&
+                openedReaderPath == (missing ? newFile : oldFile) &&
+                ClientWorkerCheck::record(reopened, "101").value("archivedEditions").toArray() == QJsonArray{blocked},
+                "F03 restart preserves the old journal and opens both available files offline");
+    }
+    write(fault, "");
+}
+
 static QByteArray checkPdfReplacement(const QUrl &endpoint, const QString &root, const QString &fault) {
     const auto data = root + "/pdf-replacement";
     const auto savedOpened = opened;
@@ -578,6 +746,10 @@ int main(int argc, char **argv) {
 #endif
     require(argc == 3, "data directory and fixture fault file supplied");
     const QString root = QString::fromLocal8Bit(argv[1]), fault = QString::fromLocal8Bit(argv[2]);
+    if (qEnvironmentVariableIsSet("BOOKORBIT_CHECK_RECOVERY")) {
+        checkDownloadRecovery(endpoint, root, fault);
+        return 0;
+    }
     if (qEnvironmentVariableIsSet("BOOKORBIT_CHECK_PDF")) {
         checkPdfReplacement(endpoint, root, fault);
         return 0;

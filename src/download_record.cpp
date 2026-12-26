@@ -170,7 +170,7 @@ QJsonObject confirmedProgress(const QJsonObject &state, const QString &profile,
                               const QString &local, const QJsonObject &remote) {
     const auto current=state.value("profile")==profile ? state : QJsonObject{};
     return update(withoutIntent(current),{{"profile",profile},{"localBase",local},{"remoteBase",remote}},
-                  {"conflictLocal","conflictRemote"});
+                  {"conflictLocal","conflictRemote","registration"});
 }
 
 QJsonObject RegisteredCopy::record(const QJsonObject &previous,const QJsonObject &book) const {

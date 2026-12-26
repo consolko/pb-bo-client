@@ -65,7 +65,7 @@ struct UpdateManagerCheck {
 };
 
 #ifdef BOOKORBIT_FSYNC_CHECK
-enum class SyncFailure { None, File, Directory, DirectoryOpen, ReplaceName };
+enum class SyncFailure { None, File, Directory, DirectoryOpen, ReplaceName, NoSpace };
 struct InstallGate {
     QSemaphore entered, resume;
 };
@@ -149,6 +149,7 @@ extern "C" int __wrap_fsync(int fd) {
         fault.installGate->entered.release();
         if (!fault.installGate->resume.tryAcquire(1,10000)) { errno=ETIMEDOUT; return -1; }
     }
+    if (!directory && destinationFile && fault.sync==SyncFailure::NoSpace) { errno=ENOSPC; return -1; }
     if((directory && destinationSync && fault.sync==SyncFailure::Directory) || (!directory && destinationFile && fault.sync==SyncFailure::File)) {
         errno=EIO; return -1;
     }
@@ -494,7 +495,75 @@ static void closeDuringInstall(const QString &base,const QString &next,InstallSh
 }
 #endif
 
+static void lostCandidate(const QString &base,const QString &package,bool restart) {
+    FileExecutor executor;
+    Client client(executor,QUrl("https://example.test"),base,nullptr,false);
+    const auto target=base+"/bookorbit.app";
+    QString error;
+    check(waitForLibrary(client) && Ota::save(target,"old version",&error),"O01 isolated target");
+    const auto [directory,manifest]=signedAttempt(base,package,target);
+    const auto file=directory+"/bookorbit.next";
+    auto manager=std::make_unique<UpdateManager>(executor,&client,base,target);
+    check(waitUntil([&]{ return manager->state()=="ready"; }),"O01 signed package recovered");
+    if (!restart) {
+        auto bytes=Ota::read(file,Ota::maxClient);
+        bytes.back()^=1;
+        check(Ota::save(file,bytes,&error),"O01 replace staged bytes without changing the length");
+    } else check(QFile::remove(file),"O01 remove candidate between verification and install");
+    check(UpdateManagerCheck::installRecovered(*manager) &&
+          waitUntil([&]{ return manager->state()!="installing"; }) && manager->state()=="error" &&
+          !client.busy() && manager->availableVersion().isEmpty() && !QFile::exists(directory+"/install.json") &&
+          Ota::read(target,100)=="old version","O01 missing or damaged file releases ready and keeps the installed app");
+    if (restart) {
+        manager.reset();
+        manager=std::make_unique<UpdateManager>(executor,&client,base,target);
+        check(waitUntil([&]{ return manager->state()=="idle"; }),"O01 invalid candidate cannot become ready on restart");
+    }
+
+    QTcpServer server;
+    check(server.listen(QHostAddress::LocalHost,0),"O01 local release server");
+    const QString endpoint="http://127.0.0.1:"+QString::number(server.serverPort());
+    const auto zip=Ota::read(package,Ota::maxArchive);
+    const auto checksums=Ota::hashFile(package).toLatin1()+"  bookorbit-pb634.zip\n";
+    QJsonArray assets;
+    for (const auto &name:QStringList{"bookorbit-pb634.zip","SHA256SUMS"})
+        assets.append(QJsonObject{{"name",name},{"size",name=="SHA256SUMS" ? checksums.size() : zip.size()},
+                                  {"browser_download_url",endpoint+"/"+name}});
+    const auto release=QJsonDocument(QJsonObject{{"tag_name",manifest["tag"]},{"draft",false},
+        {"prerelease",false},{"assets",assets}}).toJson();
+    int downloads=0;
+    QObject::connect(&server,&QTcpServer::newConnection,&server,[&] {
+        auto *socket=server.nextPendingConnection();
+        QObject::connect(socket,&QTcpSocket::readyRead,socket,[&,socket] {
+            if (!socket->canReadLine() || socket->property("sent").toBool()) return;
+            socket->setProperty("sent",true);
+            const auto path=socket->readLine().split(' ').value(1);
+            const bool archive=path=="/bookorbit-pb634.zip";
+            if (archive) ++downloads;
+            const auto &body=archive ? zip : path=="/SHA256SUMS" ? checksums : release;
+            socket->write("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: "+QByteArray::number(body.size())+"\r\n\r\n"+body);
+            socket->disconnectFromHost();
+        });
+    });
+    UpdateManagerCheck::source(*manager,QUrl(endpoint));
+    manager->check();
+    check(waitUntil([&]{ return manager->state()=="available"; }),"O01 check for updates works again");
+    manager->download();
+    check(waitUntil([&]{ return manager->state()=="ready"; }) && downloads==1 &&
+          Ota::read(target,100)=="old version","O01 a fresh signed package can be downloaded and verified");
+#ifdef BOOKORBIT_FSYNC_CHECK
+    setFault({.sync=SyncFailure::NoSpace,.target=target});
+    check(UpdateManagerCheck::installRecovered(*manager) && waitUntil([&]{ return manager->state()=="ready"; }) &&
+          Ota::read(target,100)=="old version","O01 ENOSPC before replacement retains the valid retry");
+    setFault();
+    check(UpdateManagerCheck::installRecovered(*manager) && waitUntil([&]{ return manager->state()=="installed"; }) &&
+          Ota::hashFile(target)==manifest["sha256"].toString() && downloads==1,"O01 retry uses the verified copy");
+#endif
+}
+
 static void recoveryMatrix(const QString &root,const QString &current,const QString &next,const QString &old,const QString &newest) {
+    lostCandidate(root+"/lost-candidate",next,false);
+    lostCandidate(root+"/changed-candidate",next,true);
     QString error;
     stopAfterVerification(root+"/close-after-verification",next,false);
     stopAfterVerification(root+"/cancel-after-verification",next,true);
@@ -791,6 +860,12 @@ int main(int argc,char **argv) {
         {
             UpdateManager restarted(executor,&client,root,target);
             check(waitUntil([&] { return restarted.state()!="recovering"; }) && restarted.state()=="unconfirmed" && QFile::exists(directory+"/bookorbit.next"),"startup retains and re-verifies signed unconfirmed legacy installation");
+            check(QFile::remove(directory+"/bookorbit.next"),"O01 lose staged copy after replacement");
+            const auto receipt=Ota::read(directory+"/install.json",128*1024);
+            restarted.check();
+            restarted.download();
+            check(!receipt.isEmpty() && restarted.state()=="unconfirmed" && Ota::read(directory+"/install.json",128*1024)==receipt,
+                  "O01 missing file after replacement keeps the receipt and blocks another download");
             UpdateManagerCheck::install(restarted,directory,release,true);
             check(waitUntil([&] { return restarted.state()=="installed"; }) && !QFile::exists(directory),"restart confirmation cleans only a confirmed installation");
         }

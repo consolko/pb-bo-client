@@ -5,8 +5,8 @@
 
 namespace {
 QString syncGroupKey(const QString &id,const QJsonObject &record) {
-    const auto book=record["book"].toObject();
-    return positiveId(book["id"]) ? "book:"+QString::number(book["id"].toInt()) : "file:"+id;
+    const auto bookId=libraryBookId(record);
+    return bookId > 0 ? "book:"+QString::number(bookId) : "file:"+id;
 }
 }
 
@@ -117,7 +117,7 @@ QVariantMap LibraryProjection::syncGroup(const QString &key) {
     for (const auto &id:ids) {
         const auto record=source.registry.record(id);
         if (record.isEmpty() || syncGroupKey(id,record)!=key || !syncFormat(record["format"].toString("epub"))) continue;
-        const auto book=record["book"].toObject(); const auto file=source.syncFileStatus(id,readerProfile(),&syncFiles);
+        const auto book=recordedBook(record); const auto file=source.syncFileStatus(id,readerProfile(),&syncFiles);
         if (entry.isEmpty()) entry={{"key",key},{"title",book["title"].toString(QCoreApplication::translate("BookOrbit", "Untitled"))},
             {"author",authorNames(book["authors"].toArray())},{"state","synced"},{"label",QCoreApplication::translate("BookOrbit", "Synced")}};
         variants.append(file);
@@ -148,7 +148,7 @@ QVariantMap LibraryProjection::syncSummary() {
         syncRows.replace(groups);
         QSet<int> supported; unsupportedBooks.clear();
         for (const auto value:source.registry.records()) {
-            const auto record=value.toObject(); const int id=record["book"].toObject()["id"].toInt();
+            const auto record=value.toObject(); const int id=libraryBookId(record);
             if (syncFormat(record["format"].toString("epub"))) supported.insert(id); else unsupportedBooks.insert(id);
         }
         unsupportedBooks.subtract(supported);
@@ -173,7 +173,7 @@ QVariantMap LibraryProjection::syncSummary() {
             bool supported=false,unsupported=false;
             for (const auto &id:source.registry.index().value(bookId)) {
                 const auto record=source.registry.record(id);
-                if (record["book"].toObject()["id"].toInt()!=bookId) continue;
+                if (libraryBookId(record)!=bookId) continue;
                 if (syncFormat(record["format"].toString("epub"))) supported=true; else unsupported=true;
             }
             if (unsupported && !supported) unsupportedBooks.insert(bookId); else unsupportedBooks.remove(bookId);

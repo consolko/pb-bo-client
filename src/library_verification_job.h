@@ -57,7 +57,7 @@ private:
     Result result;
     QString id, scope, profile, path;
     quint64 generation = 0, revision = 0;
-    FileStamp localStamp;
+    FileStamp localStamp, registryStamp;
     FileCancellation activeTask;
     QPointer<QNetworkReply> reply;
     QCryptographicHash hash{QCryptographicHash::Sha256};

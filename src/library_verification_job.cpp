@@ -73,6 +73,7 @@ void LibraryVerificationJob::start(QString fileId, Purpose requested) {
     scope = registry.scope();
     profile = readerProfile();
     revision = registry.revision(id);
+    registryStamp = fileStamp(registry.recordPath(id));
     path = registry.recordFile(id, registry.record(id));
     checkLocal();
 }
@@ -82,19 +83,25 @@ void LibraryVerificationJob::checkLocal() {
     const auto expected = registry.record(id)["bytes"].toDouble();
     activeTask = files.submit(this, [path = path, expected](const FileCancellation &cancel) {
         const auto stamp = fileStamp(path);
-        const auto digest = stamp.valid && stamp.bytes == expected ? digestFile(path, cancel) : QByteArray{};
+        // Refresh the worker cache as well. A repair on FAT can keep the old size and timestamps.
+        const auto digest = stamp.valid && stamp.bytes == expected ? cachedDigest(path, cancel, true) : QByteArray{};
         return std::make_pair(stamp, digest);
-    }, [this](const auto &checked, bool cancelled) {
+    }, [this, expected](const auto &checked, bool cancelled) {
         if (state == Phase::Finished) return;
         activeTask.reset();
         if (!acceptContext()) return;
         if (cancelled) { cancel(); return; }
         const auto &[stamp, digest] = checked;
         if (stamp.valid && fileStamp(path) != stamp) { finish(staleOperation()); return; }
+        if (stamp.valid && stamp.bytes == expected && digest.isEmpty()) {
+            finish(uiMessage("book_read_failed_retry"));
+            return;
+        }
         const bool valid = !digest.isEmpty() && digest == registry.record(id)["sha256"].toString().toLatin1();
         if (state == Phase::Checking) {
             if (!valid) {
-                finish(uiMessage("could_not_verify_the_local_file_is_missing_or_damaged_download_it_again"));
+                if (purpose == Purpose::CompareOnly && !digest.isEmpty()) finish({}, Outcome::Different);
+                else finish(uiMessage("could_not_verify_the_local_file_is_missing_or_damaged_download_it_again"));
                 return;
             }
             localStamp = stamp;
@@ -212,6 +219,11 @@ void LibraryVerificationJob::saveResult() {
     }
     if (different) record["remoteFileChanged"] = true;
     else {
+        if (fileStamp(path) != localStamp || fileStamp(registry.recordPath(id)) != registryStamp) {
+            finish(staleOperation());
+            return;
+        }
+        record.remove("invalid");
         record.remove("remoteFileChanged");
         DownloadRecord::clearFileErrors(record);
     }

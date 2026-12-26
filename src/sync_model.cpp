@@ -1,7 +1,7 @@
 #include "sync_model.h"
 
 int syncStateRank(const QString &state) {
-    static const QStringList syncPriority{"conflict","file","position","reader","reader_unknown","error","auth","pending","uncertain","network","unknown","synced"};
+    static const QStringList syncPriority{"conflict","file","firmware","position","reader","reader_unknown","error","auth","pending","uncertain","network","unknown","synced"};
     return syncPriority.indexOf(state);
 }
 

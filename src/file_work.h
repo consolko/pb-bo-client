@@ -7,7 +7,7 @@ struct UiMessage;
 struct Fb2Index;
 
 QByteArray digestFile(const QString &path,const FileCancellation &cancel={});
-QByteArray cachedDigest(const QString &path,const FileCancellation &cancel={});
+QByteArray cachedDigest(const QString &path,const FileCancellation &cancel={},bool refresh=false);
 bool validContent(const QString &path,const QString &format,const FileCancellation &cancel={});
 FileStamp fb2Calibration(const FileCancellation &cancel={});
 struct PreparedReaderPosition {

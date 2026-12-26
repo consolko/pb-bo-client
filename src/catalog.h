@@ -22,6 +22,8 @@ public:
     Catalog(BookOrbitSession &session, DownloadRegistry &registry, CoverCache &covers);
 
     static constexpr int pageSize = 10;
+    static constexpr int catalogQueryLimit = 200;
+    static constexpr int extendedQueryLimit = 500; // Downloads and a single collection.
     bool localView() const { return tab == DownloadsTab; }
     const QJsonArray &items() const { return current.items; }
     int page() const { return current.page; }
@@ -107,6 +109,11 @@ private:
         QVariantMap navigation;
     };
     struct PageRequest { int page; QString query; int collection; };
+    struct PageResult {
+        UiMessage message;
+        bool saved = false;
+        int lastPage = -1;
+    };
     struct DetailRequest { quint64 generation; };
     struct CollectionsRequest {};
     using Retry = std::variant<std::monostate, PageRequest, DetailRequest, CollectionsRequest>;
@@ -115,7 +122,8 @@ private:
     Current currentView() const;
     void loadCollections();
     void loadStartupCatalog();
-    std::pair<UiMessage, bool> applyPage(const QJsonObject &response, const PageRequest &page, bool background);
+    void requestPage(const PageRequest &page, const Current &valid, bool canCorrect);
+    PageResult applyPage(const QJsonObject &response, const PageRequest &page, bool background);
 
     BookOrbitSession &session;
     DownloadRegistry &registry;

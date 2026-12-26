@@ -202,6 +202,35 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def book_page(self, mode, books, page, size):
+        if mode in ("page_shrink", "page_shrink_error", "page_shrink_twice"):
+            if mode == "page_shrink_error" and page == 0:
+                return self.send(503, {})
+            books = books[:12 if mode == "page_shrink_twice" and page == 2 else 2]
+        items = books[page*size:(page+1)*size]
+        response = {"items": items, "total": len(books), "page": page, "size": size}
+        if mode.startswith("page_bad_"):
+            # Invalid pages must never update even their first (well-formed) row.
+            if items:
+                items[0] = dict(items[0], title="Rejected metadata", hasCover=False)
+            if mode == "page_bad_duplicate" and len(items) >= 2:
+                items[-1] = items[0]
+            elif mode == "page_bad_id" and len(items) >= 2:
+                items[-1] = dict(items[-1], id=1.5)
+            elif mode == "page_bad_fraction":
+                response["total"] = len(books) + 0.5
+            elif mode == "page_bad_overflow":
+                response["total"] = 2**31
+            elif mode == "page_bad_size":
+                response["size"] = size + 1
+            elif mode == "page_bad_number":
+                response["page"] = page + 0.5
+            elif mode == "page_bad_short":
+                response["items"] = items[:-1]
+            elif mode == "page_bad_extra":
+                response["total"] = 0
+        return self.send(200, response)
+
     def route(self, body):
         path = self.path.split("?", 1)[0]
         with self.server.count_lock:
@@ -367,7 +396,7 @@ class Handler(BaseHTTPRequestHandler):
             books = [book for book in books if q in (book["title"]+" "+" ".join(book["authors"])).casefold()]
             if mode == "encoded_search":
                 books = [dict(book, title=params.get("q", [""])[0]) for book in books]
-            return self.send(200, {"items": books[page*size:(page+1)*size], "total": len(books), "page": page, "size": size})
+            return self.book_page(mode, books, page, size)
         detail = re.fullmatch(r"/api/v1/books/(\d+)", path)
         if detail and self.command == "GET":
             if mode == "detail_error":
@@ -436,7 +465,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(query, str) or len(query) > 200:
                 return self.send(400, {"message": "Invalid query"})
             query = query.casefold()
-            catalog = library_books() if mode in ("features", "tabs_remove_anchor") else BOOKS
+            catalog = library_books() if mode in ("features", "tabs_remove_anchor") or mode.startswith("page_shrink") else BOOKS
             items = [dict(book) for book in catalog if query in book["title"].casefold()]
             if mode in RATINGS:
                 for book in items:
@@ -458,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
                 for book in items:
                     if book["id"] == 1:
                         book.pop("coverVersion", None)
-            return self.send(200, {"items": items[page*size:(page+1)*size], "total": len(items), "page": page, "size": size})
+            return self.book_page(mode, items, page, size)
         if path == PROGRESS:
             if self.command == "GET":
                 return self.read_progress(mode, fault)

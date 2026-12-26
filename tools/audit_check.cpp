@@ -88,9 +88,11 @@ static bool nativeCompleted=false;
 static int nativeAttempts=0;
 enum class ReaderFailure { None, BeforeSave, AfterSave };
 static ReaderFailure readerFailure = ReaderFailure::None;
+static UiMessage nativeRejection;
+static bool online = true;
 ReaderRecents history;
-bool connectNetwork() { return true; }
-bool networkConnected() { return true; }
+bool connectNetwork() { return online; }
+bool networkConnected() { return online; }
 QString readerProfile() { return profile; }
 bool readerPosition(const QString &,QString *value,bool *completed) {
     *value=position;
@@ -107,6 +109,7 @@ void scanBook(const QString &) {}
 bool openReader(const QString &) { opened=true; return true; }
 UiMessage saveReaderPosition(const QString &,const QString &expected,const PreparedReaderPosition &prepared,const QString &expectedProfile) {
     ++nativeAttempts;
+    if (!nativeRejection.isEmpty()) return nativeRejection;
     if (readerFailure == ReaderFailure::BeforeSave) return uiMessage("could_not_confirm_that_the_position_was_saved_retry_sync");
     if (expected!=position || expectedProfile!=profile) return uiMessage("the_reader_position_or_profile_has_changed_retry_sync");
     if (!prepared.coordinate || prepared.native.isEmpty()) return uiMessage("the_position_does_not_match_this_book");
@@ -417,9 +420,12 @@ void storageFailureChecks(const QUrl &endpoint,const QString &root,const QString
         wait(client,[&] { client.download(0); });
         require(waitForMaintenance(client) && storageFaults>0,"storage fault reaches the real Client transfer protocol");
         const bool afterCommit=failure==StorageFailure::OldUnlink || failure==StorageFailure::JournalUnlink;
+        const bool rejected = failure==StorageFailure::JournalFile || failure==StorageFailure::BookFile ||
+                              failure==StorageFailure::Rename;
         require((afterCommit || (QFile::exists(storageOld) && bytes(storageOld)==original)) &&
-            (failure==StorageFailure::JournalFile || !QDir(storageScope+"/transfers").entryList({"*.json"}).isEmpty()),
-            "failed critical transition retains the previous book and a recovery journal");
+            QDir(storageScope+"/transfers").entryList({"*.json"}).isEmpty()==rejected &&
+            (!rejected || QDir(storageScope).entryList({"*.part"}).isEmpty()),
+            "F05 clean definite pre-promotion failures and retain the journal for uncertain replacements");
         if (failure==StorageFailure::RecordDirectory)
             require(QDir(storageScope).entryList({"101-*.epub"}).size()>=2,"unconfirmed record replacement retains both book versions");
         storageFailure=StorageFailure::None;
@@ -1615,6 +1621,8 @@ static void downloadJobChecks(const QUrl &endpoint, const QString &root, const Q
 }
 
 #include "sync_recovery_check.h"
+#include "sync_resume_check.h"
+#include "catalog_page_check.h"
 #include "sync_edition_check.h"
 #include "zip_io_check.h"
 
@@ -2199,6 +2207,33 @@ static void contentAndStampChecks(const QString &root) {
             "a descriptor retains its original inode, and its stale stamp cannot replace the new name");
 }
 
+static void cfiIndirectionChecks(const QString &root) {
+    const auto unicode=root+"/unicode.epub", gap=root+"/empty_chunk.epub";
+    const QString ref="/6/2[chapter-ref]";
+    const auto point=[&](const QString &step,const QString &path) {
+        return "epubcfi("+ref+step+"!/4/2[p]"+path+")";
+    };
+    for (const auto &suffix:QStringList{"/1:1","/1:3","/1,:1,:3"}) {
+        const auto valid=point("",suffix);
+        PositionInfo resolved;
+        require(epubPosition(unicode,valid,nullptr,nullptr,nullptr,&resolved) && resolved.chapter==0 &&
+                resolved.offset==QStringLiteral("Test").size()+(suffix=="/1:3" ? 3 : 1) &&
+                sameEpubPosition(unicode,valid,QString(valid).remove("[chapter-ref]").remove("[p]"),true),
+                "R03 itemref ID and UTF-16 offsets identify the same text and range");
+        for (const auto &step:QStringList{"/1","/1:0","/1:1","/3:0","/2","^!","/1[chapter-ref]"}) {
+            const auto invalid=point(step,suffix);
+            require(!epubPosition(unicode,invalid,nullptr,nullptr,nullptr,&resolved) && resolved.chapter==-1 &&
+                    !sameEpubPosition(unicode,invalid,valid),"R03 reject a non-element transition without publishing a position");
+        }
+    }
+    for (const auto &step:QStringList{"/1:2","/1,:1,:2","/1,:2,:3","/1:5","/1:0^,","/1:1[bad^]]"})
+        require(!epubPosition(unicode,point("",step),nullptr),"R03 reject split pairs, bad offsets and unsupported escapes");
+    const auto left=point("","/1:0"),right=point("","/3:0");
+    require(epubPosition(gap,left,nullptr) && epubPosition(gap,right,nullptr) &&
+            !sameEpubPosition(gap,left,right) && !epubPosition(gap,point("/1:0","/1:0"),nullptr),
+            "R03 valid gaps inside the linked document preserve distinct logical positions");
+}
+
 int main(int argc,char **argv) {
     if (qEnvironmentVariableIsSet("BOOKORBIT_SYNC_CHECK")) {
 #ifdef BOOKORBIT_ARM_AUDIT
@@ -2213,8 +2248,11 @@ int main(int argc,char **argv) {
         const QString root = QString::fromLocal8Bit(argv[1]), fault = QString::fromLocal8Bit(argv[2]);
         const auto scenario = qEnvironmentVariable("BOOKORBIT_SYNC_CHECK");
         if (scenario == "zip_io") zipIoChecks(root);
+        else if (scenario == "cfi") cfiIndirectionChecks(root);
         else if (scenario == "transitions") journalTransitionChecks();
         else if (scenario == "edition") syncEditionChecks(endpoint, root, fault);
+        else if (scenario == "resume") syncResumeChecks(endpoint, root, fault);
+        else if (scenario == "catalog") catalogPageChecks(endpoint, root, fault);
         else syncRecoveryChecks(endpoint, root, fault, scenario);
         return 0;
     }

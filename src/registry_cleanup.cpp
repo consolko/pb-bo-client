@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QRegularExpression>
 #include <QUuid>
 #include <unistd.h>
@@ -254,6 +255,11 @@ void RegistryCleanup::apply(const Context &context, const Candidates &candidates
         // retired. This also covers private orphan sweeps on subsequent starts.
         const auto backup = record.value("previousPdf").toObject();
         if (backup.value("format") == "pdf" && recordPath(scope, id, backup) == path) return true;
+        for (const auto value : record.value("archivedEditions").toArray()) {
+            const auto older = value.toObject();
+            if (recordPath(scope, id, older) == path ||
+                recordPath(scope, id, older.value("previousPdf").toObject()) == path) return true;
+        }
         // A superseded transfer can also name this file as its previous
         // edition. Only the retirement entry carries the fresh digest proof.
         if (candidates.retiringPdfs.contains(path) && (!transfer || transfer->retiredPdf.path != path)) return false;

@@ -29,7 +29,7 @@ public:
     };
     enum class Outcome {
         Unchanged, Uploaded, Applied, BothRead, NoRemoteProgress, Conflict,
-        FileChanged, RemoteFileChanged, ReaderOpen, ReaderUnknown, NoPosition,
+        FileChanged, RemoteFileChanged, ReaderOpen, ReaderUnknown, Firmware, NoPosition,
         Pending, Uncertain, Network, Auth, Error
     };
     struct Result {
@@ -49,6 +49,7 @@ public:
     ~ProgressSyncJob() override;
     void start(Request request);
     FileCancellation task() const { return activeTask; }
+    static QString pendingState(const UiMessage &message);
 
     std::function<bool()> current, dialogCurrent;
     std::function<void(UiMessage)> changed;
@@ -102,6 +103,7 @@ private:
     quint64 generation = 0, revision = 0;
     int bookId = 0;
     bool superseded = false;
+    bool resumingRegistration = false, registrationNeedsReview = false;
     bool read = false, snapshotReady = false, changedChoice = false, finished = false;
     FileStamp stamp;
     PositionInfo localInfo;

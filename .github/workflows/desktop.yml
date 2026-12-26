@@ -67,7 +67,7 @@ jobs:
       - name: Install build and coverage dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git ca-certificates openssl build-essential cmake ninja-build python3 zlib1g-dev qt6-base-dev qt6-declarative-dev libqt6sql6-sqlite gcovr
+          apt-get install -y --no-install-recommends git ca-certificates openssl build-essential cmake ninja-build python3 zlib1g-dev qt6-base-dev qt6-declarative-dev libqt6sql6-sqlite qt6-svg-plugins qml6-module-qtquick qml6-module-qtquick-controls qml6-module-qtquick-layouts qml6-module-qtquick-templates qml6-module-qtquick-window qml6-module-qtqml-workerscript gcovr
       - uses: actions/checkout@v4
         with:
           # A push can span multiple commits. For a PR compare its merge to the base.
@@ -78,13 +78,13 @@ jobs:
         run: |
           cmake -S . -B build/sanitized -G Ninja -DCMAKE_BUILD_TYPE=Debug -DBOOKORBIT_CHECKS=ON \
             -DCMAKE_CXX_FLAGS_DEBUG='-O0 -g1 -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all --coverage -fprofile-update=atomic'
-          cmake --build build/sanitized -j2 --target audit_check client_check fb2_check
-      - name: Check sync, ZIP, PDF and FB2 regressions
+          cmake --build build/sanitized -j2 --target ota_check audit_check client_check fb2_check
+      - name: Check sync, files, catalog and update regressions
         env:
           ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: |
-          ctest --test-dir build/sanitized -R '^(sync_.*|pdf_replacement|fb2_positions|fb2_boundaries)$' \
+          ctest --test-dir build/sanitized -R '^(sync_.*|ota_core|pdf_replacement|download_recovery|epub_indirection|catalog_pages|fb2_positions|fb2_boundaries)$' \
             --output-on-failure --no-tests=error
       - name: Report application branch coverage for the regression suite
         if: always() && steps.build.outcome == 'success'

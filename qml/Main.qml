@@ -247,6 +247,8 @@ ApplicationWindow {
 
     readonly property string uiContext: settings ? (addingConnection ? "connection" : "settings") : client.detailVisible ? "book" : syncView ? "sync" : "catalog"
     readonly property var uiMessage: client.feedback
+    readonly property bool showingMergeNotice: client.detailVisible && !!detailData.mergedEdition
+        && !!detailData.notice && uiMessage.text === detailData.notice && messageVisible
     readonly property bool messageVisible: (uiMessage.context === uiContext || (settings && !addingConnection && uiMessage.context === "connection"))
         && (!uiMessage.bookId || !client.detailVisible || uiMessage.bookId === detailData.bookId)
         && (!uiMessage.fileId || (client.detailVisible ? uiMessage.fileId === detailData.fileId
@@ -281,7 +283,7 @@ ApplicationWindow {
         Qt.inputMethod.hide()
         if (client.offlineOnly) {
             client.searchDownloaded(searchBar.query)
-            scheduleBrowseRestore(null, 0)
+            if (client.localQuery === searchBar.query) scheduleBrowseRestore(null, 0)
         } else client.refresh(0, searchBar.query)
     }
     function clearSearch() { searchBar.query = ""; submitSearch() }
@@ -500,7 +502,7 @@ ApplicationWindow {
                 && window.uiMessage.fileId === window.selectedSyncFileId
                 && window.uiMessage.text === window.selectedSyncFile.reason
             text: client.libraryLoading ? qsTranslate("BookOrbit", "Loading downloaded books…")
-                : window.messageVisible && !shownInSyncDetails ? (window.uiMessage.text || "") : ""
+                : window.messageVisible && !shownInSyncDetails && !window.uiMessage.queryTooLong ? (window.uiMessage.text || "") : ""
             visible: text.length > 0
             font.pixelSize: 15 * window.u
             font.bold: client.busy
@@ -533,6 +535,23 @@ ApplicationWindow {
         CatalogSearch {
             id: searchBar
             appWindow: window
+        }
+        // A hard TextField maximumLength would silently truncate pasted text.
+        // Apply the same UTF-16 limit as the client while retaining the whole draft.
+        Text {
+            objectName: "searchLimitNotice"
+            readonly property string applied: client.offlineOnly ? client.localQuery : client.catalogQuery
+            visible: searchBar.visible && searchBar.query.length > client.searchLimit
+            text: qsTranslate("BookOrbit", "Enter up to %1 characters.").arg(client.searchLimit) + " "
+                + (applied.length ? qsTranslate("BookOrbit", "Results still match “%1”.").arg(applied)
+                                  : qsTranslate("BookOrbit", "No search filter is applied."))
+            textFormat: Text.PlainText
+            Layout.fillWidth: true
+            font.pixelSize: 15 * window.u
+            maximumLineCount: 2
+            elide: Text.ElideRight
+            wrapMode: Text.Wrap
+            Accessible.name: text
         }
         Text {
             objectName: "localCount"
@@ -623,7 +642,7 @@ ApplicationWindow {
         }
         ReaderButton { unit: window.u; visible: client.downloading; text: qsTranslate("BookOrbit", "Cancel download"); enabled: client.downloadCancellable; Layout.fillWidth: true; onClicked: client.cancelDownload() }
         ReaderButton { unit: window.u; objectName: "cancelVerificationButton"; visible: client.verifyingLibrary; text: qsTranslate("BookOrbit", "Cancel verification"); Layout.fillWidth: true; onClicked: client.cancelLibraryVerification() }
-        ReaderButton { unit: window.u; objectName: "retryOperation"; visible: client.canRetry && window.messageVisible; text: qsTranslate("BookOrbit", "Retry"); Layout.fillWidth: true; onClicked: client.retry() }
+        ReaderButton { unit: window.u; objectName: "retryOperation"; visible: client.canRetry && window.messageVisible && !window.showingMergeNotice; text: qsTranslate("BookOrbit", "Retry"); Layout.fillWidth: true; onClicked: client.retry() }
     }
     FormatDialog {
         id: formatDialog

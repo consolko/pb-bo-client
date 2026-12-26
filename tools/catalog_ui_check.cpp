@@ -119,6 +119,94 @@ int main(int argc, char **argv) {
         flick->setProperty("contentY",qMax(0.0,qMin(next,flick->property("contentHeight").toDouble()-viewport->height())));
         settle();
     };
+    if (qEnvironmentVariableIsSet("BOOKORBIT_CHECK_CATALOG")) {
+        require(wait(client, [&] { client.login(client.server(), "demo", "demo"); }) &&
+                client.total() == 23 && visible("catalogRange"), "U01 start with a full page");
+        const auto range = [&] { return control("catalogRange")->property("text").toString(); };
+        const auto oldRange = range();
+        const auto previous = client.books();
+        for (const auto *invalid : {"page_bad_duplicate", "page_bad_fraction"}) {
+            setFault(invalid);
+            require(!wait(client, [&] { tap("searchButton"); }) && visible("operationMessage") &&
+                    range() == oldRange && client.books() == previous, "U01 invalid pages leave the list and range intact");
+        }
+        setFault("page_shrink");
+        control("catalog")->setProperty("contentY", 100000);
+        settle();
+        require(wait(client, [&] { tap("nextPage"); }) && client.page() == 0 &&
+                control("catalog")->property("count").toInt() == 2 && range() == "Книги 1–2 из 2",
+                "U01 a shrinking catalog returns to a valid range on the last page");
+        capture("catalog-shrink");
+        setFault("features");
+        const auto checkSearch = [&](int limit, const char *frame) {
+            const auto field = control("searchField");
+            const auto applied = [&] { return client.offlineOnly() ? client.localQuery() : client.catalogQuery(); };
+            const auto submit = [&](const char *action) {
+                if (!client.offlineOnly()) return wait(client, [&] { tap(action); });
+                tap(action);
+                settle();
+                return true;
+            };
+            const QString previousFilter = QStringLiteral("Книга");
+            field->setProperty("text", previousFilter);
+            require(submit("searchButton") && applied() == previousFilter && client.searchLimit() == limit,
+                    "U02 apply a short filter in the current view");
+            const auto exact = QString(limit - 2, 'x') + QStringLiteral("📚");
+            const auto draft = exact + 'y';
+            field->setProperty("text", "");
+            require(QMetaObject::invokeMethod(field, "insert", Q_ARG(int, 0), Q_ARG(QString, draft)),
+                    "U02 insert the entire oversized UTF-16 draft into the text field");
+            settle();
+            const auto notice = control("searchLimitNotice")->property("text").toString();
+            require(visible("searchLimitNotice") && notice.contains(QString::number(limit)) &&
+                    notice.contains(previousFilter), "U02 show the limit and applied filter before submitting");
+            bool completed = false;
+            const bool ok = waitForClient(client, [&] { tap("searchButton"); }, &completed);
+            settle();
+            require(completed && !ok && client.status().contains(QString::number(limit)) &&
+                    field->property("text").toString() == draft && applied() == previousFilter &&
+                    visible("searchLimitNotice"), "U02 rejection preserves the whole editable draft and existing filter");
+            capture(frame);
+            field->setProperty("text", exact);
+            require(!visible("searchLimitNotice") && submit("searchButton") && applied() == exact,
+                    "U02 accept a surrogate pair at the end of the exact limit");
+            require(submit("clearSearch") && applied().isEmpty() && field->property("text").toString().isEmpty() &&
+                    !visible("searchLimitNotice"), "U02 clear both the draft and applied filter");
+        };
+        checkSearch(200, "catalog-query-limit");
+        require(wait(client, [&] { client.openCollection(12, "Общая библиотека"); }) &&
+                client.collectionId() == 12, "U02 open a collection for its independent search limit");
+        checkSearch(500, "collection-query-limit");
+        tap("downloadsTab"); settle();
+        require(client.offlineOnly(), "U02 open Downloads for local search");
+        checkSearch(500, "local-query-limit");
+        require(warnings == 0, "U01/U02 no QML warnings");
+        require(wait(client, [&] { client.showDownloaded(false); }) &&
+                wait(client, [&] { client.showDetail(1); }), "F03 open the original catalog card");
+        client.selectFile(101);
+        reveal("detailScroll", "downloadButton");
+        require(wait(client, [&] { tap("downloadButton"); }) && waitForMaintenance(client),
+                "F03 download an EPUB before the server merges books");
+        auto &registry = ClientWorkerCheck::registry(client);
+        const auto oldFile = registry.recordFile("101", registry.record("101"));
+        setFault("book_merged_changed");
+        require(!wait(client, [&] { client.refreshDetail(); }) && visible("downloadMergedEdition") &&
+                !visible("redownloadButton") && !visible("retryOperation") && visible("operationMessage") &&
+                !visible("fileCheckResult") && control("downloadMergedEdition")->isEnabled(),
+                "F03 a changed merged book offers a separate edition");
+        reveal("detailScroll", "downloadButton");
+        capture("merged-download");
+        reveal("detailScroll", "downloadMergedEdition");
+        require(wait(client, [&] { tap("downloadMergedEdition"); }) && waitForMaintenance(client) &&
+                client.detail()["bookId"].toInt() == 77 && !visible("downloadMergedEdition") &&
+                visible("readArchivedEdition-1") && control("readArchivedEdition-1")->isEnabled() &&
+                registry.recordFile("101", registry.record("101")) != oldFile && QFile::exists(oldFile),
+                "F03 touch downloads the new copy and keeps access to the previous edition");
+        reveal("detailScroll", "downloadButton");
+        capture("merged-archive");
+        require(warnings == 0, "F03 no QML warnings when switching editions");
+        return 0;
+    }
     if (qEnvironmentVariableIsSet("BOOKORBIT_CHECK_PDF")) {
         require(wait(client, [&] { client.login(client.server(), "demo", "demo"); }) &&
                 wait(client, [&] { client.showDetail(1); }), "F01 open an isolated multi-format book");
@@ -504,7 +592,8 @@ int main(int argc, char **argv) {
     require(!wait(client,[&] { tap("verifyLibraryButton"); }) && client.status().contains("отличается: 1"), "settings action checks files without synchronizing progress");
     tap("navigationButton"); settle();
     client.showDetail(1); settle(); client.selectFile(101); settle();
-    require(client.detail()["remoteFileChanged"].toBool() && control("fileCheckResult")->property("text").toString().contains("приостановлен"), "card exposes durable mismatch warning");
+    require(client.detail()["remoteFileChanged"].toBool() && !visible("reconcilePositions") &&
+            control("fileCheckResult")->property("text").toString().contains("приостановлен"), "card exposes durable mismatch warning");
     require(control("downloadButton")->property("text").toString()=="Читать локально", "valid local file remains readable when the server file differs");
     reveal("detailScroll","redownloadButton"); capture("library-check-mismatch");
     setFault("features");

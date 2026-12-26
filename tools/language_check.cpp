@@ -28,6 +28,30 @@ static void require(bool ok, const char *label) {
     std::fflush(stdout);
     if (!ok) std::exit(1);
 }
+// Exercise the real asynchronous installation path with a private test
+// destination. Device policy and the running executable are outside this test.
+struct UpdateManagerCheck {
+    static void missingCandidate(FileExecutor &files, Client &client, const QString &root) {
+        const auto dir = root + "/update/attempt";
+        const auto destination = root + "/test.app";
+        UpdateManager manager(files, &client, root, destination);
+        require(waitUntil([&] { return manager.state() == "idle"; }), "isolated update directory loaded");
+        QFile original(destination);
+        require(QDir().mkpath(dir) && original.open(QIODevice::WriteOnly) && original.write("old") == 3,
+                "prepare a disposable update destination");
+        original.close();
+        manager.phase = "ready";
+        manager.attemptDir = dir;
+        manager.candidateVersion = "9.9.9";
+        manager.prepared = {{"version", manager.candidateVersion}, {"bytes", 100}};
+        require(client.prepareUpdate(), "lock before installation");
+        manager.installPrepared(false);
+        require(waitUntil([&] { return manager.state() == "error" && !client.busy(); }) &&
+                !manager.canInstall() && manager.availableVersion().isEmpty() && !manager.message().isEmpty() &&
+                !QFile::exists(dir + "/install.json") && original.open(QIODevice::ReadOnly) && original.readAll() == "old",
+                "O01 missing staged update releases the lock and leaves the original intact");
+    }
+};
 static void settle() {
     QEventLoop loop;
     QTimer::singleShot(350, &loop, &QEventLoop::quit);
@@ -63,6 +87,7 @@ int main(int argc, char **argv) {
     FileExecutor files;
     Client client(files, QUrl("https://example.invalid"), storage.path());
     require(waitForLibrary(client),"registry snapshot loaded");
+    UpdateManagerCheck::missingCandidate(files, client, storage.path() + "/ota-test");
     require(client.language() == "system", "first launch follows system without persisting a manual choice");
     const auto scope=ClientWorkerCheck::scope(client);
     const QString markupTitle = "<b>A & B</b>";

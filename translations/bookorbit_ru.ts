@@ -3,6 +3,26 @@
   <context>
     <name>BookOrbit</name>
     <message>
+      <source>Could not read the file. Try opening it again.</source>
+      <translation>Не удалось прочитать файл. Попробуйте открыть его ещё раз.</translation>
+    </message>
+    <message>
+      <source>The previous edition is missing or has changed.</source>
+      <translation>Файл предыдущего издания отсутствует или изменился.</translation>
+    </message>
+    <message>
+      <source>Download as a separate edition</source>
+      <translation>Скачать как отдельное издание</translation>
+    </message>
+    <message>
+      <source>The previous reading position and any existing local file will be kept separately.</source>
+      <translation>Старая позиция чтения и файл, если он есть на устройстве, сохранятся отдельно.</translation>
+    </message>
+    <message>
+      <source>Open previous edition</source>
+      <translation>Открыть предыдущее издание</translation>
+    </message>
+    <message>
       <source>Open PDF backup</source>
       <translation>Открыть резервную копию PDF</translation>
     </message>
@@ -1592,6 +1612,10 @@ On device</source>
         <translation>Доступно обновление приложения.</translation>
     </message>
     <message>
+        <source>The prepared update is unavailable. Check for updates and download it again.</source>
+        <translation>Подготовленное обновление недоступно. Проверьте обновления и скачайте его заново.</translation>
+    </message>
+    <message>
         <source>Update download cancelled.</source>
         <translation>Загрузка обновления отменена.</translation>
     </message>
@@ -1823,12 +1847,24 @@ Download an EPUB or FB2 from the catalog.</source><translation>Пока нече
       <translation>Для поиска в каталоге введите не более 200 символов.</translation>
     </message>
     <message>
+      <source>Enter up to %1 characters.</source>
+      <translation>Введите не более %1 символов.</translation>
+    </message>
+    <message>
+      <source>Results still match “%1”.</source>
+      <translation>Показаны результаты по запросу «%1».</translation>
+    </message>
+    <message>
+      <source>No search filter is applied.</source>
+      <translation>Поисковый фильтр не применён.</translation>
+    </message>
+    <message>
       <source>The book was merged. Sync its position again.</source>
       <translation>Книги объединены. Синхронизируйте позицию ещё раз.</translation>
     </message>
     <message>
-      <source>The merged book has a different file. Your copy was kept. Position sync is paused.</source>
-      <translation>В объединённой книге другой файл. Ваша копия сохранена. Синхронизация позиции приостановлена.</translation>
+      <source>Could not confirm that the merged book matches the local file. Position sync is paused.</source>
+      <translation>Не удалось подтвердить, что файл объединённой книги совпадает с локальной копией. Синхронизация позиции приостановлена.</translation>
     </message>
 </context>
 </TS>

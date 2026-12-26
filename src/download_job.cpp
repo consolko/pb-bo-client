@@ -39,10 +39,24 @@ UiMessage incomplete() {
 
 struct StageResult {
     bool journal = false;
+    bool discarded = false;
     bool invalidContent = false;
-    FileStamp stamp;
+    FileStamp stamp, journalStamp;
     QString error;
 };
+
+// Only before promotion, and only for this attempt. If the payload is gone
+// after a possible rename, keep the journal for recovery.
+bool discardStage(const QString &journal, const FileStamp &journalStamp,
+                  const QString &staging, const FileStamp &stamp) {
+    if (!journalStamp.valid || fileStamp(journal) != journalStamp) return false;
+    if (stamp.valid && (fileStamp(staging) != stamp || !QFile::remove(staging))) return false;
+    const QFileInfo part(staging);
+    if (part.exists() || part.isSymLink() || !syncDirectory(part.absolutePath()) ||
+        fileStamp(journal) != journalStamp || !QFile::remove(journal)) return false;
+    syncDirectory(QFileInfo(journal).absolutePath());
+    return true;
+}
 
 struct RecordResult {
     FileCommitResult write;
@@ -77,7 +91,7 @@ void DownloadJob::cancel() {
 
 void DownloadJob::finish(UiMessage message, bool success) {
     if (state == Phase::Finished) return;
-    if (!success && (state == Phase::Staging || state == Phase::Moving || state == Phase::Committing) &&
+    if (!success && !journal.isEmpty() && (state == Phase::Staging || state == Phase::Moving || state == Phase::Committing) &&
         generation == registry.generation() && scope == registry.scope()) {
         registry.blockTransfer(journal);
     }
@@ -112,7 +126,8 @@ bool DownloadJob::acceptContext() {
 }
 
 bool DownloadJob::readerClosed() const {
-    return (previous.isEmpty() && !QFile::exists(oldFile)) || readerFileState(oldFile) == ReaderFileState::Closed;
+    return ((previous.isEmpty() || mode == Mode::SeparateEdition) && !QFile::exists(oldFile)) ||
+           readerFileState(oldFile) == ReaderFileState::Closed;
 }
 
 bool DownloadJob::checkNetwork() {
@@ -124,11 +139,11 @@ bool DownloadJob::checkNetwork() {
     return false;
 }
 
-void DownloadJob::start(QJsonObject book, QString destination, bool renew, bool refetch, PdfBackup backup) {
+void DownloadJob::start(QJsonObject book, QString destination, bool renew, bool refetch, Mode action) {
     if (state != Phase::Preparing || !id.isEmpty()) return;
     result.book = std::move(book);
     directory = std::move(destination);
-    pdfBackup = backup;
+    mode = action;
     allowRefresh = renew;
     generation = registry.generation();
     scope = registry.scope();
@@ -139,7 +154,15 @@ void DownloadJob::start(QJsonObject book, QString destination, bool renew, bool 
     previous = registry.record(id);
     result.first = previous.isEmpty();
     const int bookId = result.book.value("id").toInt();
-    if (bookId <= 0 || (!result.first && previous.value("bookId").toInt() != bookId)) {
+    if (mode == Mode::SeparateEdition) {
+        mergeTarget = previous.value("mergedInto").toInt();
+        const auto owner = previous.value("bookId").toInt();
+        if (owner <= 0 || mergeTarget <= 0 || owner == mergeTarget || (bookId != owner && bookId != mergeTarget) ||
+            !previous.value("remoteFileChanged").toBool() || registry.needsRecovery(id)) {
+            finish(staleOperation());
+            return;
+        }
+    } else if (bookId <= 0 || (!result.first && previous.value("bookId").toInt() != bookId)) {
         finish(uiMessage("this_file_is_already_linked_to_another_book_refresh_the_details"));
         return;
     }
@@ -162,7 +185,9 @@ void DownloadJob::start(QJsonObject book, QString destination, bool renew, bool 
 
 void DownloadJob::fetchMetadata() {
     if (!enter(Phase::Metadata, uiMessage("checking_the_current_file_version")) || !checkNetwork()) return;
-    const auto path = "/api/v1/books/" + QString::number(result.book.value("id").toInt());
+    const int bookId = mode == Mode::SeparateEdition
+        ? (fetchingTarget ? mergeTarget : previous.value("bookId").toInt()) : result.book.value("id").toInt();
+    const auto path = "/api/v1/books/" + QString::number(bookId);
     reply = session.jsonRequest(path, {}, true, BookOrbitSession::JsonShape::Object,
         [self = QPointer<DownloadJob>(this)](const BookOrbitSession::JsonResult &response) {
             if (self && self->state == Phase::Metadata) self->acceptMetadata(response);
@@ -174,6 +199,34 @@ void DownloadJob::acceptMetadata(const BookOrbitSession::JsonResult &response) {
     if (!acceptContext()) return;
     if (response.httpStatus == 401 && allowRefresh && session.canRefresh()) {
         refresh();
+        return;
+    }
+    if (mode == Mode::SeparateEdition) {
+        // A stored merge is only an offer. Confirm the source still points
+        // to that target and the target owns exactly this file ID.
+        if (!fetchingTarget && response.httpStatus == 404 && response.mergedBookId == mergeTarget) {
+            fetchingTarget = true;
+            fetchMetadata();
+            return;
+        }
+        if (!response.ok()) {
+            result.unauthorized = response.httpStatus == 401;
+            finish(response.message);
+            return;
+        }
+        if (!fetchingTarget || response.object.value("id") != mergeTarget || !response.object.value("authors").isArray()) {
+            finish(staleOperation());
+            return;
+        }
+        const auto selected = uniqueBookFile(response.object, edition.id);
+        edition = Edition::fromJson(selected);
+        if (!edition.canDownload()) {
+            finish(uiMessage("the_selected_file_is_no_longer_on_the_server_refresh_the_book_details"));
+            return;
+        }
+        result.book = DownloadRecord::detailedBook(response.object);
+        result.book["selectedFile"] = selected;
+        receive();
         return;
     }
     if (response.httpStatus == 404 && response.mergedBookId > 0) {
@@ -348,7 +401,7 @@ void DownloadJob::checkPrevious() {
     if (!enter(Phase::Checking, uiMessage("checking_the_book_file"))) return;
     const auto backup = previous.value("previousPdf").toObject();
     const bool pdf = previous.value("format") == "pdf";
-    const auto backupPath = pdf && backup.value("format") == "pdf" && pdfBackup == PdfBackup::Preserve
+    const auto backupPath = pdf && backup.value("format") == "pdf" && mode == Mode::Normal
         ? RegistryStorage::availableRecord(scope, id, backup) : QString{};
     activeTask = files.submit(this, [path = oldFile, pdf, backupPath, backup, next = hash.result().toHex()](const FileCancellation &cancel) {
         // A PDF may become the recovery copy. Recheck its actual bytes, even on FAT.
@@ -372,7 +425,7 @@ void DownloadJob::previousChecked(const QByteArray &digest, bool backupIntact) {
         return;
     }
     const auto newHash = hash.result().toHex();
-    if (!result.first && !registry.needsRecovery(id) && previous.value("sha256").toString().toLatin1() == newHash &&
+    if (mode != Mode::SeparateEdition && !result.first && !registry.needsRecovery(id) && previous.value("sha256").toString().toLatin1() == newHash &&
         previous.value("format").toString("epub") == edition.format && digest == newHash &&
         !RegistryStorage::availableRecord(scope, id, previous).isEmpty()) {
         if (previous.contains("remoteFileChanged")) {
@@ -390,13 +443,21 @@ void DownloadJob::previousChecked(const QByteArray &digest, bool backupIntact) {
     const DownloadRecord::RegisteredCopy copy{
         result.book.value("id").toInt(), edition.id, QFileInfo(finalPath).fileName(),
         directory == scope ? QString{} : directory, edition.format, newHash, bytes};
-    record = copy.record(previous, result.book);
+    if (mode == Mode::SeparateEdition) {
+        // One atomic JSON switch publishes the new owner with a clean journal
+        // and a complete, inactive copy of every older edition's state.
+        auto archived = previous;
+        auto editions = archived.take("archivedEditions").toArray();
+        editions.append(archived);
+        record = copy.record({}, result.book);
+        record["archivedEditions"] = editions;
+    } else record = copy.record(previous, result.book);
     // Neither structural validation nor launching the reader proves a PDF is
     // readable. Preserve a matching backup until the user chooses the current
     // copy instead. If the backup was lost, protect the current intact file.
-    if (previous.value("format") == "pdf" && oldStamp.valid && digest != newHash) {
+    if (mode != Mode::SeparateEdition && previous.value("format") == "pdf" && oldStamp.valid && digest != newHash) {
         const bool intact = !previous.value("invalid").toBool() && digest == previous.value("sha256").toString().toLatin1();
-        if (intact && (pdfBackup == PdfBackup::ReplaceWithCurrent || !backupIntact))
+        if (intact && (mode == Mode::ReplacePdfBackup || !backupIntact))
             record["previousPdf"] = identity(previous);
     }
     if (!usableDirectory(scope, directory)) {
@@ -412,7 +473,7 @@ void DownloadJob::stage() {
     // Shared download directories cannot be swept for orphans. Journal the
     // superseded backup so a crash after the record switch is recoverable.
     const auto older = previous.value("previousPdf").toObject();
-    if (older.value("format") == "pdf" && older != record.value("previousPdf").toObject() &&
+    if (mode != Mode::SeparateEdition && older.value("format") == "pdf" && older != record.value("previousPdf").toObject() &&
         !registry.recordFile(id, older).isEmpty())
         transfer["retiredPdf"] = identity(older);
     const auto journalBytes = QJsonDocument(transfer).toJson();
@@ -425,46 +486,66 @@ void DownloadJob::stage() {
         StageResult stage;
         if (fileCancelled(cancel) || !makeDurableDirectory(QFileInfo(journal).absolutePath(), &stage.error) ||
             !makeDurableDirectory(QFileInfo(recordPath).absolutePath(), &stage.error)) return stage;
-        const auto saved = saveDurable(journal, journalBytes);
+        const FileStamp absent;
+        const auto saved = saveDurable(journal, journalBytes, &absent);
         stage.error = saved.detail;
         stage.journal = saved.state == FileCommitState::Complete;
-        if (!stage.journal || fileCancelled(cancel)) return stage;
-        const auto staged = commitFile(*file);
+        if (!stage.journal) return stage;
+        stage.journalStamp = fileStamp(journal);
+        const auto discard = [&](const FileStamp &stamp) {
+            stage.discarded = discardStage(journal, stage.journalStamp, staging, stamp);
+        };
+        if (fileCancelled(cancel)) { discard({}); return stage; }
+        const auto staged = commitFile(*file, &absent);
         stage.error = staged.detail;
-        if (staged.state != FileCommitState::Complete || fileCancelled(cancel)) return stage;
+        if (staged.state == FileCommitState::FailedBeforeReplace) discard({});
+        if (staged.state != FileCommitState::Complete) return stage;
         const auto stamp = fileStamp(staging);
         if (stamp.valid) {
             stage.invalidContent = !validContent(staging, format, cancel);
-            if (!stage.invalidContent && fileStamp(staging) == stamp) stage.stamp = stamp;
+            if (stage.invalidContent || fileCancelled(cancel)) discard(stamp);
+            else if (fileStamp(staging) == stamp) stage.stamp = stamp;
         }
         return stage;
     }, [this, file](const StageResult &stage, bool cancelled) {
         if (file->isOpen()) file->cancelWriting();
+        if (stage.discarded) journal.clear();
+        if (stage.stamp.valid) {
+            promote(stage.stamp, stage.journalStamp);
+            return;
+        }
         if (cancelled || !acceptContext()) return;
-        if (!stage.stamp.valid) {
-            if (stage.invalidContent && oldStamp.valid && !result.first) {
-                finish(uiMessage("the_saved_book_is_damaged_the_previous_book_is_still_available"));
-                return;
-            }
-            if (diagnostic) diagnostic("transfer.persistence_failed", {{"stage", "journal_or_staging"}, {"detail", stage.error}});
-            finish(uiMessage(stage.journal ? "could_not_save_the_book" :
-                             "could_not_save_the_download_journal_the_previous_book_is_still_available"));
+        if (stage.invalidContent && oldStamp.valid && !result.first) {
+            finish(uiMessage("the_saved_book_is_damaged_the_previous_book_is_still_available"));
             return;
         }
-        if (fileStamp(staging) != stage.stamp || !usableDirectory(scope, directory) || !readerClosed()) {
-            finish(uiMessage("could_not_save_the_book"));
-            return;
-        }
-        promote(stage.stamp);
+        if (diagnostic) diagnostic("transfer.persistence_failed", {{"stage", "journal_or_staging"}, {"detail", stage.error}});
+        finish(uiMessage(stage.journal ? "could_not_save_the_book" :
+                         "could_not_save_the_download_journal_the_previous_book_is_still_available"));
     });
 }
 
-void DownloadJob::promote(const FileStamp &stamp) {
-    if (!enter(Phase::Moving, uiMessage("checking_the_book_file"))) return;
+void DownloadJob::promote(const FileStamp &stamp, const FileStamp &journalStamp) {
+    auto discard = [source = staging, stamp, journal = journal, journalStamp](const FileCancellation &) {
+        return discardStage(journal, journalStamp, source, stamp);
+    };
+    if (state == Phase::Finished || !validContext() || !usableDirectory(scope, directory) || !readerClosed()) {
+        files.submit(&files, discard, [](bool, bool) {});
+        if (acceptContext()) finish(uiMessage("could_not_save_the_book"));
+        return;
+    }
+    QPointer<FileExecutor> executor(&files);
+    if (!enter(Phase::Moving, uiMessage("checking_the_book_file"))) {
+        if (executor) executor->submit(executor, discard, [](bool, bool) {});
+        return;
+    }
     activeTask = files.submit(this, [source = staging, destination = finalPath, stamp,
-                                     digest = hash.result().toHex()](const FileCancellation &cancel) {
-        if (fileCancelled(cancel) || fileStamp(source) != stamp ||
-            moveDurable(source, destination).state != FileCommitState::Complete) return FileStamp{};
+                                     discard, digest = hash.result().toHex()](const FileCancellation &cancel) {
+        if (fileStamp(source) != stamp) return FileStamp{};
+        if (fileCancelled(cancel)) { discard(cancel); return FileStamp{}; }
+        const auto move = moveDurable(source, destination);
+        if (move.state == FileCommitState::FailedBeforeReplace) discard(cancel);
+        if (move.state != FileCommitState::Complete) return FileStamp{};
         const auto saved = fileStamp(destination);
         if (!saved.valid || cachedDigest(destination, cancel) != digest || fileStamp(destination) != saved)
             return FileStamp{};
@@ -486,13 +567,14 @@ void DownloadJob::commit(const FileStamp &stamp) {
     }
     state = Phase::Committing;
     activeTask = files.submit(this, [path = recordPath, record = record, stamp, destination = finalPath,
+                                     source = mode == Mode::SeparateEdition ? previous : QJsonObject{},
                                      old = oldFile, before = oldStamp, expected = registryStamp](const FileCancellation &cancel) {
         if (fileCancelled(cancel) || fileStamp(destination) != stamp || fileStamp(old) != before ||
-            fileStamp(path) != expected)
+            fileStamp(path) != expected || (!source.isEmpty() && (!expected.valid || readObject(path) != source)))
             return RecordResult{{FileCommitState::FailedBeforeReplace, "file changed"}, {}};
         const auto json = QJsonDocument(record).toJson();
         if (json.size() > maxJson) return RecordResult{{FileCommitState::FailedBeforeReplace, "record too large"}, {}};
-        return RecordResult{saveDurable(path, json), fileStamp(path)};
+        return RecordResult{saveDurable(path, json, &expected), fileStamp(path)};
     }, [this, stamp](const RecordResult &saved, bool cancelled) {
         registry.finishDownloadWrite(id, recordPath, saved.write.state);
         if (!acceptContext()) return;

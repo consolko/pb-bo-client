@@ -209,15 +209,15 @@ void Catalog::loadCollections() {
 
 void Catalog::refresh(int targetPage, QString query) {
     if (busy() || targetPage < 0) return;
-    if (!current.collection && query.size() > 200) {
+    if (query.size() > (current.collection ? extendedQueryLimit : catalogQueryLimit)) {
         // Keep the draft and the last usable page. Even a session refresh
         // would be unnecessary traffic for a query the server cannot accept.
         pending = {};
         emit started({}, 0, 0);
-        emit finished(uiMessage("catalog_query_too_long"), false, "catalog");
+        emit finished(current.collection ? uiMessage("search_query_too_long").arg(extendedQueryLimit)
+                                         : uiMessage("catalog_query_too_long"), false, "catalog");
         return;
     }
-    if (current.collection && query.size() > 500) return;
     if (localView() || collectionsView()) changeView(CatalogTab, catalogPage);
     browseRequested = true;
     const auto valid = currentView();
@@ -235,29 +235,48 @@ void Catalog::refresh(int targetPage, QString query) {
         emit finished(uiMessage("sign_in_to_the_server_first"), false, "catalog");
         return;
     }
+    requestPage(page, valid, true);
+}
+
+void Catalog::requestPage(const PageRequest &page, const Current &valid, bool canCorrect) {
     const auto route = page.collection ? collectionRoute(page.collection, page.page, page.query)
                                        : QStringLiteral("/api/v1/books/query");
     request(page.collection ? Request::Read : Request::CatalogQuery, route, catalogPayload(page.page, page.query),
-            [this, page, valid](const QJsonObject &response) {
+            [this, page, valid, canCorrect](const QJsonObject &response) {
         if (!valid()) return;
-        const auto [message, saved] = applyPage(response, page, false);
-        if (saved) pending = {};
-        emit finished(message, saved, "catalog");
+        const auto result = applyPage(response, page, false);
+        if (canCorrect && result.lastPage >= 0) {
+            // Keep the current view until the replacement arrives. A shrinking
+            // catalog must not cause another automatic request on this retry.
+            const PageRequest corrected{result.lastPage, page.query, page.collection};
+            pending = corrected;
+            requestPage(corrected, valid, false);
+            return;
+        }
+        if (result.saved) pending = {};
+        emit finished(result.message, result.saved, "catalog");
     }, valid);
 }
 
-std::pair<UiMessage, bool> Catalog::applyPage(const QJsonObject &response, const PageRequest &page, bool background) {
+Catalog::PageResult Catalog::applyPage(const QJsonObject &response, const PageRequest &page, bool background) {
     const auto array = response["items"].toArray();
-    if (!response["items"].isArray() || !response["total"].isDouble() || response["total"].toDouble() < 0 ||
-        response["page"].toInt(-1) != page.page || array.size() > pageSize) {
-        return {uiMessage("the_server_returned_an_invalid_catalog"), false};
-    }
+    // QJsonValue::toInt rejects fractions, wrong types and out-of-range values.
+    const int total = response["total"].toInt(-1);
+    const auto invalid = uiMessage("the_server_returned_an_invalid_catalog");
+    if (!response["items"].isArray() || total < 0 || response["page"].toInt(-1) != page.page ||
+        response["size"].toInt(-1) != pageSize) return {invalid};
+    const int last = total ? (total - 1) / pageSize : 0;
+    if (page.page > last) return {invalid, false, array.isEmpty() ? last : -1};
+    if (array.size() != qMin(pageSize, total - page.page * pageSize)) return {invalid};
     QJsonArray parsed;
+    QSet<int> seen;
     for (const auto value : array) {
         const auto book = value.toObject();
-        if (!positiveId(book["id"]) || !book["files"].isArray()) {
+        const int id = book["id"].toInt();
+        if (id <= 0 || seen.contains(id) || !book["files"].isArray()) {
             return {uiMessage("invalid_book_record"), false};
         }
+        seen.insert(id);
         parsed.append(selectBookFile(book));
     }
     covers.stop();
@@ -272,7 +291,7 @@ std::pair<UiMessage, bool> Catalog::applyPage(const QJsonObject &response, const
     current.loaded = true;
     current.items = std::move(parsed);
     current.page = page.page;
-    current.total = response["total"].toInt();
+    current.total = total;
     current.query = page.query;
     emit pageChanged();
     emit browseResultsChanged();
@@ -552,7 +571,7 @@ void Catalog::loadStartupCatalog() {
                 if (guard) report(result.message);
                 return;
             }
-            const auto [message, saved] = applyPage(result.object, first, true);
-            if (!saved) report(message);
+            const auto page = applyPage(result.object, first, true);
+            if (!page.saved) report(page.message);
         });
 }

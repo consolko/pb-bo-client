@@ -7,8 +7,8 @@
 #include <cmath>
 
 int libraryBookId(const QJsonObject &record) {
-    const auto book=record["book"].toObject();
-    return book.isEmpty() ? record["bookId"].toInt() : book["id"].toInt();
+    const auto id = record["book"].toObject().value("id");
+    return positiveId(id) ? id.toInt() : record["bookId"].toInt();
 }
 
 QJsonArray bookFiles(const QJsonObject &book) {
@@ -58,6 +58,19 @@ QJsonObject recordedEdition(const QJsonObject &record) {
     file["role"] = "content";
     if (!file.contains("sizeBytes")) file["sizeBytes"] = record.value("bytes");
     return file;
+}
+
+// v1 records can lack the catalog entirely. This local projection is never
+// evidence that the file still belongs to this book on the server.
+QJsonObject recordedBook(const QJsonObject &record) {
+    auto book = record.value("book").toObject();
+    book["id"] = libraryBookId(record);
+    if (book.value("title").toString().isEmpty())
+        book["title"] = QCoreApplication::translate("BookOrbit", "Book · file ") + QString::number(record.value("fileId").toInt());
+    const auto selected = recordedEdition(record);
+    book["selectedFile"] = selected;
+    if (book.value("files").toArray().isEmpty()) book["files"] = QJsonArray{selected};
+    return book;
 }
 
 QString fileFormat(const QJsonObject &file) {
